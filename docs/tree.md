@@ -1,6 +1,6 @@
 # pharmacogenomics-guidelines-mcp-server - Directory Structure
 
-Generated on: 2026-11-20 22:45:49
+Generated on: 2026-12-13 20:59:37
 
 ```text
 pharmacogenomics-guidelines-mcp-server/
@@ -232,6 +232,7 @@ pharmacogenomics-guidelines-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
