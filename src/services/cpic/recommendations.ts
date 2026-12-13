@@ -14,7 +14,7 @@ import { resolveDiplotype } from './evidence.js';
 import { type IncompleteMatch, summarizeIncompleteMatches } from './incomplete-matches.js';
 import { emptyPageNotice } from './notices.js';
 import { clinicalCaveat } from './provenance.js';
-import type { CpicFilter } from './query.js';
+import type { CpicFilter, CpicQuery } from './query.js';
 import type { DiplotypeKey, Drug, Recommendation, TestAlert } from './records.js';
 
 /** An explicitly supplied gene result, never inferred from another result kind. */
@@ -22,6 +22,8 @@ export type ExplicitGeneResult = {
   kind: 'phenotype' | 'activityScore' | 'alleleStatus';
   value: string;
 };
+type ResolvedResult = ExplicitGeneResult & { alertScores?: readonly string[] };
+type Candidate = CpicFilter | Required<Pick<CpicQuery, 'alertPhenotype'>>;
 /** Normalized selectors validated by the public tool before any network request. */
 export interface RecommendationQuery extends DrugSelector {
   activityScore?: string;
@@ -117,13 +119,20 @@ function pageRows<T>(rows: T[], input: { limit: number; offset: number }) {
   };
 }
 
+function lookupFilter(gene: string, value: string): CpicFilter {
+  return (gene === 'HLA-A' || gene === 'HLA-B') && hlaAllele(gene, value)
+    ? { column: `lookupkey->>${gene}` as const, operator: 'isNotNull' }
+    : { column: 'lookupkey', operator: 'contains', value: { [gene]: value } };
+}
+
 async function resolveResults(
   workflow: CpicWorkflow,
   inputs: Record<string, ExplicitGeneResult>,
+  alertsView: boolean,
   field?: 'phenotype' | 'activityScore',
 ) {
-  const resolved: Record<string, ExplicitGeneResult> = {};
-  const candidates: { gene: string; column: string; values: string[] }[] = [];
+  const resolved: Record<string, ResolvedResult> = Object.create(null);
+  const candidates: Candidate[] = [];
   for (const [index, [gene, input]] of Object.entries(inputs).entries()) {
     const unsupported = () =>
       validationError(
@@ -183,16 +192,37 @@ async function resolveResults(
       )
     )
       throw unsupported();
-    resolved[gene] = { kind: input.kind, value: selected ?? supplied };
+    const value = selected ?? supplied;
+    resolved[gene] = { kind: input.kind, value };
+    if (input.kind === 'activityScore') {
+      for (const score of matches)
+        candidates.push({
+          column: 'activityscore',
+          operator: 'contains',
+          value: { [gene]: score },
+        });
+      continue;
+    }
+    if (input.kind === 'alleleStatus') {
+      candidates.push(lookupFilter(gene, value));
+      continue;
+    }
+    // Some alerts identify a phenotype only through the source score. Others name it directly.
+    if (alertsView && method === 'ACTIVITY_SCORE') {
+      const scores = new Set<string>();
+      for (const row of references)
+        if (row.result === value && row.activityscore != null) scores.add(row.activityscore);
+      if (scores.size) {
+        const alertScores = [...scores];
+        resolved[gene].alertScores = alertScores;
+        candidates.push({ alertPhenotype: { gene, phenotype: value, scores: alertScores } });
+        continue;
+      }
+    }
     candidates.push({
-      gene,
-      column:
-        input.kind === 'phenotype'
-          ? 'phenotypes'
-          : input.kind === 'activityScore'
-            ? 'activityscore'
-            : 'lookupkey',
-      values: input.kind === 'activityScore' ? matches : [selected ?? supplied],
+      column: alertsView ? 'phenotype' : 'phenotypes',
+      operator: 'contains',
+      value: { [gene]: value },
     });
   }
   return { resolved, candidates };
@@ -201,23 +231,18 @@ async function resolveResults(
 async function collectCandidates(
   workflow: CpicWorkflow,
   filters: CpicFilter[],
-  candidates: { gene: string; column: string; values: string[] }[],
+  candidates: Candidate[],
   byId = new Map<number, Recommendation>(),
   endpoint: 'recommendation' | 'test_alert' = 'recommendation',
 ) {
-  for (const { gene, column, values } of candidates) {
-    for (const value of values) {
-      const predicate: CpicFilter =
-        (gene === 'HLA-A' || gene === 'HLA-B') && column === 'lookupkey' && hlaAllele(gene, value)
-          ? { column: `lookupkey->>${gene}` as const, operator: 'isNotNull' }
-          : { column, operator: 'contains', value: { [gene]: value } };
-      const rows = await workflow.scan(endpoint, {
-        filters: [...filters, predicate],
-      });
-      for (const row of rows) {
-        byId.set(row.id, row);
-        if (byId.size > 2000) throw queryTooBroad(2000);
-      }
+  for (const candidate of candidates) {
+    const rows =
+      'alertPhenotype' in candidate
+        ? await workflow.scan('test_alert', { filters, ...candidate })
+        : await workflow.scan(endpoint, { filters: [...filters, candidate] });
+    for (const row of rows) {
+      byId.set(row.id, row);
+      if (byId.size > 2000) throw queryTooBroad(2000);
     }
   }
   return [...byId.values()].sort((left, right) => left.id - right.id);
@@ -225,19 +250,18 @@ async function collectCandidates(
 function matchesResult(
   row: Recommendation,
   gene: string,
-  result: ExplicitGeneResult,
+  result: ResolvedResult,
   phenotype: Recommendation['phenotypes'],
 ): boolean {
-  if (result.kind === 'phenotype') return phenotype?.[gene] === result.value;
-  if (result.kind === 'activityScore') {
+  if (result.kind === 'phenotype' && phenotype && Object.hasOwn(phenotype, gene))
+    return phenotype[gene] === result.value;
+  if (result.kind !== 'alleleStatus') {
     const score = row.activityscore?.[gene];
     const key = row.lookupkey?.[gene];
-    return (
-      score !== undefined &&
-      key !== undefined &&
-      equalScore(score, result.value) &&
-      equalScore(key, result.value)
-    );
+    if (score === undefined || key === undefined || !equalScore(score, key)) return false;
+    return result.kind === 'activityScore'
+      ? equalScore(score, result.value)
+      : result.alertScores?.some((value) => equalScore(score, value)) === true;
   }
   const status = row.allelestatus?.[gene];
   return (
@@ -477,11 +501,7 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
     rows = await collectCandidates(
       workflow,
       filters,
-      Object.entries(genotypeKeys).map(([gene, value]) => ({
-        gene,
-        column: 'lookupkey',
-        values: [value],
-      })),
+      Object.entries(genotypeKeys).map(([gene, value]) => lookupFilter(gene, value)),
       byId,
       endpoint,
     );
@@ -523,6 +543,7 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
       ? await resolveResults(
           workflow,
           supplied,
+          alertsView,
           input.phenotype !== undefined
             ? 'phenotype'
             : input.activityScore !== undefined
@@ -532,16 +553,7 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
       : { resolved: {}, candidates: [] };
   const resolved = resolution.resolved;
   if (input.mode === 'results') {
-    rows = await collectCandidates(
-      workflow,
-      filters,
-      resolution.candidates.map((candidate) => ({
-        ...candidate,
-        column: alertsView && candidate.column === 'phenotypes' ? 'phenotype' : candidate.column,
-      })),
-      new Map(),
-      endpoint,
-    );
+    rows = await collectCandidates(workflow, filters, resolution.candidates, new Map(), endpoint);
     validateRows(rows);
     if (
       drug &&

@@ -150,6 +150,14 @@ export function upstream(data: Dataset) {
     rows = rows.filter((row) => {
       const record = row as Record<string, unknown>;
       for (const [key, value] of url.searchParams) {
+        if (key === 'or') {
+          const matches = ['phenotype', 'activityscore'].some((column) =>
+            Object.entries(record[column] ?? {}).some(([gene, result]) =>
+              value.includes(`${column}.cs.${JSON.stringify(JSON.stringify({ [gene]: result }))}`),
+            ),
+          );
+          if (!matches) return false;
+        }
         if (value === 'not.is.null') {
           const [column, member] = key.split('->>');
           const object = record[column ?? ''] as Record<string, unknown> | undefined;

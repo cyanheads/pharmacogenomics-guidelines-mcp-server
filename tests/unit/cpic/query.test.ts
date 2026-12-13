@@ -5,8 +5,79 @@
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CpicService } from '@/services/cpic/cpic-service.js';
+import { buildCpicUrl } from '@/services/cpic/query.js';
 
 afterEach(() => vi.unstubAllGlobals());
+it.each([
+  ['guideline', '*'],
+  ['drug', '*'],
+  ['allele', '*,allele_definition(*)'],
+  ['recommendation', '*,guideline(*),drug(*)'],
+] as const)('keeps the default %s selection independent of optional reads', (endpoint, select) => {
+  const params = new URL(buildCpicUrl(endpoint)).searchParams;
+  expect(params.get('select')).toBe(select);
+  expect(params.has('publications.order')).toBe(false);
+});
+
+it('quotes each alert alternative as one JSON containment operand', () => {
+  const params = new URL(
+    buildCpicUrl('test_alert', {
+      filters: [{ column: 'drugid', operator: 'eq', value: 'RxNorm:2670' }],
+      alertPhenotype: { gene: 'CYP2D6', phenotype: 'Poor, (A)', scores: ['0.0', '≥3.0'] },
+    }),
+  ).searchParams;
+  expect(params.getAll('or')).toEqual([
+    '(phenotype.cs."{\\"CYP2D6\\":\\"Poor, (A)\\"}",activityscore.cs."{\\"CYP2D6\\":\\"0.0\\"}",activityscore.cs."{\\"CYP2D6\\":\\"≥3.0\\"}")',
+  ]);
+  expect(params.get('drugid')).toBe('eq.RxNorm:2670');
+});
+
+it('selects only ATC candidate fields and skips unassigned records', () => {
+  const params = new URL(
+    buildCpicUrl('drug', {
+      projection: 'atc',
+      filters: [{ column: 'atcid', operator: 'isNotNull' }],
+    }),
+  ).searchParams;
+  expect(params.get('select')).toBe('drugid,name,atcid');
+  expect(params.get('atcid')).toBe('not.is.null');
+});
+
+it('orders embedded citations without changing the parent page order', () => {
+  const params = new URL(buildCpicUrl('guideline', { projection: 'publications' })).searchParams;
+  expect(params.get('select')).toBe(
+    '*,publications:publication(id,title,year,month,journal,pmid,pmcid,doi,url,version)',
+  );
+  expect(params.get('publications.order')).toBe('year.desc.nullslast,id.asc');
+  expect(params.get('order')).toBe('id.asc');
+});
+
+it('embeds variant and location rows in the filtered allele page', () => {
+  const params = new URL(
+    buildCpicUrl('allele', {
+      projection: 'definitionVariants',
+      filters: [{ column: 'name', operator: 'substring', value: '(*2A)' }],
+    }),
+  ).searchParams;
+  expect(params.get('select')).toBe(
+    '*,allele_definition(*,allele_location_value(*,sequence_location(*)))',
+  );
+  expect(params.get('name')).toBe('imatch.\\(\\*2A\\)');
+});
+
+it.each([
+  { projection: 'atc' },
+  { projection: 'publications' },
+  { projection: 'definitionVariants' },
+  { alertPhenotype: { gene: 'CYP2D6', phenotype: 'Poor Metabolizer', scores: ['0.0'] } },
+] as const)('refuses a relationship or alert filter on the wrong endpoint', (query) => {
+  expect(() => buildCpicUrl('recommendation', query)).toThrow(
+    expect.objectContaining({
+      data: expect.objectContaining({ reason: 'invalid_selector', retryable: false }),
+    }),
+  );
+});
+
 describe('CPIC scalar query semantics', () => {
   it.each([
     ['eq', 'clopidogrel', 'eq.clopidogrel'],

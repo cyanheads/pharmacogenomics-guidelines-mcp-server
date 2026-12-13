@@ -8,6 +8,7 @@ import {
   emptyPageNotice,
   getCpicService,
   PairSchema,
+  type PairSearch,
   provenanceSchema,
   searchPairs,
 } from '@/services/cpic/index.js';
@@ -64,7 +65,7 @@ const queryFields = {
 export const pgxSearchPairs = tool('pgx_search_pairs', {
   title: 'Search evaluated gene–drug pairs',
   description:
-    'Search evaluated gene–drug pairs by gene, literal drug-name substring, exact drug/RxNorm/ATC identifiers, evaluation level or testing label. Filters combine with AND; identifiers never fall back to name-only search. Results include source drug identifiers and guideline links for pgx_get_guideline. A pair evaluation is not a prescribing recommendation. Follow nextOffset to continue.',
+    'Search evaluated gene–drug pairs by gene, literal drug-name substring, exact drug or RxNorm ID, ATC prefix or code, evaluation level or testing label. Filters combine with AND. Identifiers never fall back to name-only search. Results include source drug identifiers and guideline links for pgx_get_guideline. A pair evaluation is not a prescribing recommendation. Follow nextOffset to continue.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object(queryFields),
   output: z.object({
@@ -81,7 +82,15 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
     provenance: provenanceSchema,
   }),
   enrichment: {
-    effectiveQuery: z.object(queryFields).describe('Normalized filters and effective paging.'),
+    effectiveQuery: z
+      .object({
+        ...queryFields,
+        atcMatch: z
+          .enum(['prefix', 'exact'])
+          .optional()
+          .describe('Applied ATC match, omitted when atcId is unset.'),
+      })
+      .describe('Normalized filters and effective paging.'),
     ...cappedEnrichmentFields,
   },
   enrichmentTrailer: {
@@ -124,15 +133,22 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
     },
   ],
   async handler(input, ctx) {
-    const query = { ...input, limit: Math.min(input.limit, 100) };
-    for (const key of ['geneSymbol', 'drugName', 'drugId', 'rxnormId', 'atcId'] as const) {
+    const { atcId: rawAtcId, ...filters } = input;
+    const atcId = optionalText(rawAtcId)?.replace(/^ATC:/i, '').toUpperCase();
+    const query = {
+      ...filters,
+      limit: Math.min(input.limit, 100),
+      ...(atcId
+        ? { atcId, atcMatch: atcId.length === 7 || atcId === 'NA' ? 'exact' : 'prefix' }
+        : {}),
+    } satisfies PairSearch;
+    for (const key of ['geneSymbol', 'drugName', 'drugId', 'rxnormId'] as const) {
       const value = optionalText(input[key]);
       if (value === undefined) delete query[key];
       else query[key] = value;
     }
     if (query.geneSymbol) query.geneSymbol = query.geneSymbol.toUpperCase();
     if (query.rxnormId) query.rxnormId = query.rxnormId.replace(/^RxNorm:/i, '');
-    if (query.atcId) query.atcId = query.atcId.replace(/^ATC:/i, '').toUpperCase();
     const result = await getCpicService().workflow(ctx, (workflow) => searchPairs(workflow, query));
     const notices: string[] =
       input.limit > 100 ? ['Requested limit clamped to the 100-row cap.'] : [];

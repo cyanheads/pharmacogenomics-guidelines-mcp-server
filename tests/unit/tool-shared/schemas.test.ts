@@ -18,7 +18,7 @@ import { recordSchemas } from '@/services/cpic/records.js';
 describe('shared input boundaries', () => {
   it.each([
     { schema: rxnormIdSchema, prefix: 'RxNorm', codes: ['32968'] },
-    { schema: atcIdSchema, prefix: 'ATC', codes: ['B01AC04', 'b01ac04'] },
+    { schema: atcIdSchema, prefix: 'ATC', codes: ['B01AC04', 'b01ac04', 'N', 'n06ab', 'NA'] },
   ])('advertises the runtime casing contract for $prefix', ({ schema, prefix, codes }) => {
     const pattern = z.toJSONSchema(schema).pattern;
     expect(pattern).toBeTypeOf('string');

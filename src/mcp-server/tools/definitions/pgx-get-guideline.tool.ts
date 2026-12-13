@@ -12,6 +12,7 @@ import {
   getCpicService,
   getGuideline,
   PairSchema,
+  PublicationsSchema,
   provenanceSchema,
 } from '@/services/cpic/index.js';
 import { formatLossless, losslessEnrichmentTrailers } from '../shared/lossless-renderer.js';
@@ -55,7 +56,7 @@ const fields = {
 export const pgxGetGuideline = tool('pgx_get_guideline', {
   title: 'Get guideline coverage',
   description:
-    'Retrieve guideline coverage by source ID, exact gene symbol or exact drug name/ID. Default summary pages complete guideline records with exact drugCount/pairCount. view=drugs or pairs requires by=id and pages only that related collection, retaining its guideline descriptor. Ambiguous drug names page candidates for retry with drugId. Follow page.nextOffset for the selected collection. Missing coverage is found=false. Consult linked guidelines before clinical use.',
+    'Retrieve guideline coverage by source ID, exact gene symbol or exact drug name/ID. Default summary pages complete guideline records with publications and exact drugCount/pairCount. view=drugs or pairs requires by=id and pages only that related collection, retaining its guideline descriptor. Ambiguous drug names page candidates for retry with drugId. Follow page.nextOffset for the selected collection. Missing coverage is found=false. Consult linked guidelines before clinical use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({ ...fields, ...paginationFields }),
   output: z.object({
@@ -67,6 +68,7 @@ export const pgxGetGuideline = tool('pgx_get_guideline', {
         z
           .object({
             record: GuidelineSchema.describe('Complete source guideline.'),
+            publications: PublicationsSchema,
             drugCount: z.number().int().min(0).describe('Exact number of related source drugs.'),
             pairCount: z
               .number()

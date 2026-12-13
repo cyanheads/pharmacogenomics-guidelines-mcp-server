@@ -4,7 +4,7 @@
  */
 import type { CpicWorkflow } from './cpic-service.js';
 import type { CpicFilter } from './query.js';
-import type { Diplotype } from './records.js';
+import type { Diplotype, PopulationFrequency } from './records.js';
 
 const frequencyScanCap = 2000;
 
@@ -63,7 +63,7 @@ export async function resolveDiplotype(
   }
   const guidance =
     records.length === 0
-      ? 'Call pgx_search_alleles for this gene and pgx_list_reference with topic phenotypes; supply a supported diplotype or allele-status result.'
+      ? 'Use pgx_search_alleles with nameContains to find full allele names for this gene and pgx_list_reference with topic phenotypes to check supported results. Supply a supported diplotype or allele-status result.'
       : records.length > 1
         ? 'Call pgx_list_reference with topic phenotypes for this gene; do not infer one gene result from an ambiguous diplotype.'
         : '';
@@ -78,20 +78,24 @@ export async function resolveDiplotype(
   };
 }
 
-/** Normalized exact allele selectors and public page bounds. */
+/** Normalized allele selectors and public page bounds. */
 export interface AlleleSearch {
   clinicalFunctionalStatus?: string;
   geneSymbol: string;
+  includeDefinitionVariants: boolean;
   includePopulationFrequencies: boolean;
   limit: number;
   name?: string;
+  nameContains?: string;
   offset: number;
 }
 
-/** Read a source allele page and optionally join complete bounded population-frequency evidence. */
+/** Page source alleles with independent definition and population evidence. */
 export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch) {
   const filters: CpicFilter[] = [{ column: 'genesymbol', operator: 'eq', value: input.geneSymbol }];
   if (input.name !== undefined) filters.push({ column: 'name', operator: 'eq', value: input.name });
+  if (input.nameContains !== undefined)
+    filters.push({ column: 'name', operator: 'substring', value: input.nameContains });
   if (input.clinicalFunctionalStatus !== undefined)
     filters.push({
       column: 'clinicalfunctionalstatus',
@@ -99,11 +103,12 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
       value: input.clinicalFunctionalStatus,
     });
   let effectiveName = input.name;
-  let result = await workflow.page('allele', {
-    filters,
+  const pageQuery = {
+    ...(input.includeDefinitionVariants && { projection: 'definitionVariants' as const }),
     limit: input.limit,
     offset: input.offset,
-  });
+  };
+  let result = await workflow.page('allele', { ...pageQuery, filters });
   if (input.name !== undefined && result.items.length === 0) {
     const suffix = input.name.toUpperCase().startsWith(input.geneSymbol.toUpperCase())
       ? input.name.slice(input.geneSymbol.length).trimStart()
@@ -117,46 +122,46 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
       if (!exactExists) {
         effectiveName = suffix;
         result = await workflow.page('allele', {
+          ...pageQuery,
           filters: filters.map((filter) =>
             filter.column === 'name'
               ? { column: 'name', operator: 'eq' as const, value: suffix }
               : filter,
           ),
-          limit: input.limit,
-          offset: input.offset,
         });
       }
     }
   }
-  if (!input.includePopulationFrequencies || result.items.length === 0) {
-    return {
-      effectiveName,
-      items: result.items,
-      page: result.page,
-      provenance: workflow.provenance(),
-    };
+  const { items, page } = result;
+  if (!items.length || (!input.includePopulationFrequencies && !input.includeDefinitionVariants))
+    return { effectiveName, items, page, provenance: workflow.provenance() };
+  let frequenciesByName: Map<string, PopulationFrequency[]> | undefined;
+  if (input.includePopulationFrequencies) {
+    const names = [...new Set(items.map((row) => row.name))];
+    const frequencies = await workflow.scan(
+      'population_frequency_view',
+      {
+        filters: [
+          { column: 'genesymbol', operator: 'eq', value: input.geneSymbol },
+          { column: 'name', operator: 'in', value: names },
+        ],
+      },
+      frequencyScanCap,
+    );
+    frequenciesByName = Map.groupBy(frequencies, (frequency) => frequency.name);
   }
-  const names = [...new Set(result.items.map((row) => row.name))];
-  const frequencies = await workflow.scan(
-    'population_frequency_view',
-    {
-      filters: [
-        { column: 'genesymbol', operator: 'eq', value: input.geneSymbol },
-        { column: 'name', operator: 'in', value: names },
-      ],
-    },
-    frequencyScanCap,
-  );
-  return {
-    effectiveName,
-    items: result.items.map((row) =>
-      workflow.join(row, {
-        populationFrequencies: frequencies.filter(
-          (frequency) => frequency.genesymbol === row.genesymbol && frequency.name === row.name,
-        ),
-      }),
-    ),
-    page: result.page,
-    provenance: workflow.provenance(),
-  };
+  const joined = items.map((row) => {
+    // Move the embed in place so the definition and child versions retain their request origin.
+    const definitionVariants = row.allele_definition?.allele_location_value;
+    if (row.allele_definition) delete row.allele_definition.allele_location_value;
+    const populationFrequencies = frequenciesByName
+      ?.get(row.name)
+      ?.filter((frequency) => frequency.genesymbol === row.genesymbol);
+    return workflow.join(row, {
+      ...(input.includeDefinitionVariants &&
+        definitionVariants !== undefined && { definitionVariants }),
+      ...(frequenciesByName && { populationFrequencies: populationFrequencies ?? [] }),
+    });
+  });
+  return { effectiveName, items: joined, page, provenance: workflow.provenance() };
 }

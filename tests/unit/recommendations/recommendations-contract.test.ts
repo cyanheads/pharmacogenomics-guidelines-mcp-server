@@ -232,6 +232,41 @@ describe('explicit recommendation matches', () => {
 });
 
 describe('genotype source matching', () => {
+  it('accepts plain text implications in RPC candidates and preserves full row text', async () => {
+    const implications = 'Source prose\nwith a second line.';
+    upstream({
+      diplotypes: [diplotype()],
+      rpc: [{ recommendationid: 1, implications: 'Candidate text' }],
+      recommendations: [{ ...recommendation(), implications }],
+    });
+    const output = await success({ mode: 'genotype', genotype: { CYP2C19: '*1/*2' } });
+    expect(output).toMatchObject({ status: 'matched', items: [{ implications }] });
+  });
+  it('returns plain text alongside gene maps on the same results page', async () => {
+    upstream({
+      references: [reference('CYP2C19', 'Normal')],
+      recommendations: [recommendation(), { ...recommendation(2), implications: 'Unmapped.' }],
+    });
+    const output = await success({ mode: 'results', geneSymbol: 'CYP2C19', phenotype: 'Normal' });
+    expect(output).toMatchObject({
+      status: 'matched',
+      items: [{ implications: { CYP2C19: 'n/a' } }, { implications: 'Unmapped.' }],
+    });
+  });
+  it('preserves mapped, null and absent implications on joined recommendations', async () => {
+    const { implications: _implications, ...sparse } = recommendation(3);
+    upstream({
+      diplotypes: [diplotype()],
+      rpc: [{ recommendationid: 1, implications: { CYP2C19: 'n/a' } }],
+      recommendations: [recommendation(), { ...recommendation(2), implications: null }, sparse],
+    });
+    const output = await success({ mode: 'genotype', genotype: { CYP2C19: '*1/*2' } });
+    expect(output.items).toEqual([
+      recommendation(),
+      { ...recommendation(2), implications: null },
+      sparse,
+    ]);
+  });
   it.each([{ drugName: 'example' }, { drugId: 'D1' }])(
     'filters cross-drug RPC results with %j',
     async (selector) => {

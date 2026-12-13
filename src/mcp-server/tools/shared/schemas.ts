@@ -38,13 +38,13 @@ export const rxnormIdSchema = z
     'Decimal RxNorm ID, optionally prefixed RxNorm: in any casing; outer whitespace is ignored and blank means unset.',
   );
 
-/** Exact ATC membership identifier, not a hierarchy query. */
+/** Normalization precedes the choice between ATC prefix and exact membership. */
 export const atcIdSchema = z
   .string()
   .regex(/^(?:\s*|\s*(?:[Aa][Tt][Cc]:)?[A-Za-z\d]{1,7}\s*)$/)
   .optional()
   .describe(
-    'Exact ATC code (1–7 letters/digits) in any casing, optionally prefixed ATC: in any casing; outer whitespace is ignored and blank means unset.',
+    'ATC code of 1–7 letters or digits. Seven characters and the source value NA match exactly. Shorter codes match prefixes, including the code itself but excluding NA. The optional ATC: prefix and code accept any casing. Outer whitespace is ignored and blank means unset.',
   );
 
 /** Shared public list inputs; the caller owns the flat root object. */

@@ -209,6 +209,61 @@ it.each([false, true])(
   },
 );
 
+it('keeps variant and frequency origins separate through a second allele page', async () => {
+  const variant = {
+    version: 4,
+    variantallele: 'R',
+    sequence_location: { version: 5, dbsnpid: null, position: 94781859 },
+  };
+  const definition = { id: 7, name: '*2', genesymbol: 'G', version: 3 };
+  const allele = { id: 12, name: '*2', genesymbol: 'G', definitionid: 7, version: 2 };
+  const frequency = { genesymbol: 'G', name: '*2', population_group: 'A', version: 6 };
+  vi.stubGlobal('fetch', async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/allele')) {
+      expect(url.searchParams.get('offset')).toBe('1');
+      expect(url.searchParams.get('select')).toContain('allele_location_value');
+      return Response.json(
+        [{ ...allele, allele_definition: { ...definition, allele_location_value: [variant] } }],
+        {
+          headers: { 'content-range': '1-1/2' },
+        },
+      );
+    }
+    expect(url.pathname).toBe('/v1/population_frequency_view');
+    expect(url.searchParams.get('name')).toBe('in.("*2")');
+    return Response.json([frequency]);
+  });
+  const output = assertSurfaces(
+    await runToolContract(searchAllelesTool, {
+      geneSymbol: 'G',
+      limit: 1,
+      offset: 1,
+      nameContains: '*',
+      includeDefinitionVariants: true,
+      includePopulationFrequencies: true,
+    }),
+  );
+  expect(output.items).toEqual([
+    {
+      ...allele,
+      allele_definition: definition,
+      definitionVariants: [variant],
+      populationFrequencies: [frequency],
+    },
+  ]);
+  expect(output.provenance).toMatchObject({
+    rowVersions: expect.arrayContaining([
+      { path: '/items/0', requestIndex: 0, version: 2 },
+      { path: '/items/0/allele_definition', requestIndex: 0, version: 3 },
+      { path: '/items/0/definitionVariants/0', requestIndex: 0, version: 4 },
+      { path: '/items/0/definitionVariants/0/sequence_location', requestIndex: 0, version: 5 },
+      { path: '/items/0/populationFrequencies/0', requestIndex: 1, version: 6 },
+    ]),
+  });
+  expect(output.page).toEqual({ limit: 1, offset: 1, total: 2, returned: 1, nextOffset: null });
+});
+
 it('retains all large allele and frequency rows without a byte-budget notice', async () => {
   const { alleles, frequencies } = network(2, '東京🧬'.repeat(1000));
   const result = await runToolContract(searchAllelesTool, {

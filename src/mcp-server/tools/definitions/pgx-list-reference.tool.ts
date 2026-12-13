@@ -91,19 +91,19 @@ const staticRows = {
     {
       value: 'RxNorm / ATC',
       meaning:
-        'rxnormId accepts digits or RxNorm: followed by digits. atcId accepts an optional ATC: prefix and 1–7 letters/digits; exact ATC membership only, not hierarchy expansion. Prefixes and ATC letters accept any casing; outer whitespace is ignored and blank means unset.',
+        'rxnormId accepts digits with an optional RxNorm: prefix. atcId accepts 1–7 letters or digits with an optional ATC: prefix. Short codes match prefixes, including the class itself. Seven-character codes and the NA placeholder match exactly. N excludes NA. Prefixes and ATC letters accept any casing. Outer whitespace is ignored and blank means unset.',
       sourceUrl: apiUrl,
     },
     {
       value: 'guideline selectors',
       meaning:
-        'pgx_get_guideline by=id requires guidelineId; by=gene requires geneSymbol; by=drug requires exactly one drugName or drugId. Omit other-mode selectors. Default view=summary pages complete guideline records with exact related counts. view=drugs or pairs requires by=id and pages only that collection; follow page.nextOffset. Ambiguous drug names page candidates instead.',
+        'pgx_get_guideline by=id requires guidelineId, by=gene requires geneSymbol, and by=drug requires exactly one drugName or drugId. Omit other-mode selectors. Default view=summary pages complete guideline records with publications and exact related counts. view=drugs or pairs requires by=id and pages only that collection. Follow page.nextOffset. Ambiguous drug names page candidates instead.',
       sourceUrl: apiUrl,
     },
     {
       value: 'allele and guideline paging',
       meaning:
-        'limit defaults to 25; positive safe integers above 100 clamp to 100 with a notice. Nonpositive, fractional or unsafe limits fail before fetching. Allele and guideline pages retain complete rows. Allele population-frequency view rows are joined only with includePopulationFrequencies=true. Follow page.nextOffset.',
+        'limit defaults to 25. Positive safe integers above 100 clamp to 100 with a notice. Nonpositive, fractional or unsafe limits fail before fetching. Allele and guideline pages retain complete rows. Use either name for an exact allele name or nameContains for a case-insensitive literal fragment. Request definition locations with includeDefinitionVariants=true and population evidence with includePopulationFrequencies=true, independently or together. Follow page.nextOffset.',
       sourceUrl: apiUrl,
     },
     {
@@ -115,7 +115,7 @@ const staticRows = {
     {
       value: 'source result notation',
       meaning:
-        'Source-supported diplotypes include star alleles, HLA allele-specific positive/negative status and non-star sequence names. Gene lookupmethod determines result kinds: PHENOTYPE permits phenotype; ACTIVITY_SCORE permits phenotype or activityScore; ALLELE_STATUS permits alleleStatus. Inspect genes and phenotypes topics; never infer omitted genes or convert a phenotype to a score.',
+        'Source-supported diplotypes include star alleles, HLA allele-specific positive/negative status and non-star sequence names. Gene lookupmethod determines result kinds. PHENOTYPE permits phenotype, ACTIVITY_SCORE permits phenotype or activityScore, and ALLELE_STATUS permits alleleStatus. For score genes, alerts missing a gene’s phenotype can match any source score for that phenotype. Inspect genes and phenotypes topics. Never infer omitted genes or convert a phenotype to a single score.',
       sourceUrl: apiUrl,
     },
     {
@@ -242,6 +242,9 @@ export const pgxListReference = tool('pgx_list_reference', {
       return result;
     }
     const items = staticRows[input.topic];
+    const provenance = staticProvenance(
+      input.topic === 'input_formats' ? '2026-12-13' : '2026-10-19',
+    );
     const page = {
       limit: 100,
       offset: 0,
@@ -251,12 +254,14 @@ export const pgxListReference = tool('pgx_list_reference', {
     };
     ctx.enrich({
       effectiveQuery: { topic: input.topic, limit: 100, offset: 0 },
-      notices: ['Static vocabulary verified 2026-10-19; no upstream request was made.'],
+      notices: [
+        `Static vocabulary verified ${provenance.verificationDate}; no upstream request was made.`,
+      ],
       truncated: false,
       shown: items.length,
       cap: 100,
     });
-    return { items, page, provenance: staticProvenance() };
+    return { items, page, provenance };
   },
   format: formatLossless,
 });

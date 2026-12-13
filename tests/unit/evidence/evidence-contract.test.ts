@@ -192,7 +192,7 @@ describe('pgx_lookup_diplotype contract', () => {
     expect(output.found).toBe(count > 0);
     expect(output.guidance).toBe(
       count === 0
-        ? 'Call pgx_search_alleles for this gene and pgx_list_reference with topic phenotypes; supply a supported diplotype or allele-status result.'
+        ? 'Use pgx_search_alleles with nameContains to find full allele names for this gene and pgx_list_reference with topic phenotypes to check supported results. Supply a supported diplotype or allele-status result.'
         : 'Call pgx_list_reference with topic phenotypes for this gene; do not infer one gene result from an ambiguous diplotype.',
     );
     expect(output.notices).toEqual([output.guidance]);
@@ -200,6 +200,29 @@ describe('pgx_lookup_diplotype contract', () => {
 });
 
 describe('pgx_search_alleles contract', () => {
+  it('sends a complete HGVS name literally and leaves the default definition intact', async () => {
+    const name = 'c.1905+1G>A (*2A)';
+    const row = {
+      id: 1,
+      name,
+      genesymbol: 'DPYD',
+      definitionid: 2,
+      allele_definition: { id: 2, genesymbol: 'DPYD', name, version: 3 },
+    };
+    const fetch = vi.fn(async (input: string) => {
+      const params = new URL(input).searchParams;
+      expect(params.get('name')).toBe('eq.c.1905+1G>A (*2A)');
+      expect(params.get('select')).toBe('*,allele_definition(*)');
+      return source([row]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, { geneSymbol: 'DPYD', name }),
+    );
+    expect(output.items).toEqual([row]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['*17', 'cyp2c19 *17'])('resolves literal status and safe name %s', async (name) => {
     const requests: URL[] = [];
     const record = {
@@ -338,6 +361,206 @@ describe('pgx_search_alleles contract', () => {
     findings: '\r\n ``` **source**  \n',
     allele_definition: { id: 4, genesymbol: 'CYP2C19', name: '*2', pharmvarid: null, version: 8 },
   };
+  const variantSelect = '*,allele_definition(*,allele_location_value(*,sequence_location(*)))';
+  it.each([
+    ['*2a', 'imatch.\\*2a'],
+    ['(*2A)', 'imatch.\\(\\*2A\\)'],
+    ['c.1905+1G>A', 'imatch.c\\.1905\\+1G>A'],
+  ])('matches literal DPYD fragment %s alongside exact status', async (fragment, filter) => {
+    const row = { id: 1, genesymbol: 'DPYD', name: 'c.1905+1G>A (*2A)', definitionid: 2 };
+    const fetch = vi.fn(async (input: string) => {
+      const params = new URL(input).searchParams;
+      expect(params.getAll('name')).toEqual([filter]);
+      expect(params.get('genesymbol')).toBe('eq.DPYD');
+      expect(params.get('clinicalfunctionalstatus')).toBe('imatch.^no function$');
+      expect(params.get('select')).toBe('*,allele_definition(*)');
+      return source([row]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, {
+        geneSymbol: 'dpyd',
+        name: ' ',
+        nameContains: ` ${fragment} `,
+        clinicalFunctionalStatus: 'no function',
+        includeDefinitionVariants: false,
+      }),
+    );
+    expect(output.items).toEqual([row]);
+    expect(output.effectiveQuery).toEqual({
+      geneSymbol: 'DPYD',
+      nameContains: fragment,
+      clinicalFunctionalStatus: 'no function',
+      includeDefinitionVariants: false,
+      includePopulationFrequencies: false,
+      limit: 25,
+      offset: 0,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['DPYD*2A', 'imatch.DPYD\\*2A'],
+    ['.*|\\', 'imatch.\\.\\*\\|\\\\'],
+    ['a'.repeat(500), `imatch.${'a'.repeat(500)}`],
+  ])('never broadens substring misses for %s', async (nameContains, filter) => {
+    const fetch = vi.fn(async (input: string) => {
+      expect(new URL(input).searchParams.get('name')).toBe(filter);
+      return source([]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, {
+        geneSymbol: 'DPYD',
+        nameContains,
+        includeDefinitionVariants: true,
+        includePopulationFrequencies: true,
+      }),
+    );
+    expect(output.items).toEqual([]);
+    expect(output.notices).toEqual([
+      'No alleles matched. Call pgx_list_reference with topic genes to check gene coverage, or remove the supplied nameContains filter in pgx_search_alleles.',
+    ]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('rejects conflicting names with actionable recovery before fetching', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const result = await runToolContract(searchAllelesTool, {
+      geneSymbol: 'DPYD',
+      name: ' Reference ',
+      nameContains: ' ref ',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_selector',
+          recovery: { hint: expect.stringContaining('nameContains') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('nameContains');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('rejects overlong name fragments before fetching', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const result = await runToolContract(searchAllelesTool, {
+      geneSymbol: 'DPYD',
+      nameContains: 'x'.repeat(501),
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('returns sparse relationships exactly once without synthesizing missing rows', async () => {
+    const definition = allele.allele_definition;
+    const base = { id: 1, genesymbol: 'CYP2C19', name: '*1', definitionid: 4 };
+    const parents = [
+      base,
+      { ...base, id: 2, allele_definition: null },
+      { ...base, id: 3, allele_definition: definition },
+    ];
+    const variants = [
+      { alleledefinitionid: 4, locationid: 5, variantallele: 'R', sequence_location: null },
+      { alleledefinitionid: 4, locationid: 6, variantallele: 'del' },
+      {
+        alleledefinitionid: 4,
+        locationid: 7,
+        variantallele: 'ATGA(2)',
+        sequence_location: { id: 7, genesymbol: 'CYP2C19', dbsnpid: null, position: null },
+      },
+    ];
+    const relationships = [null, [], variants];
+    const fetch = vi.fn(async (input: string) => {
+      expect(new URL(input).searchParams.get('select')).toBe(variantSelect);
+      return source([
+        ...parents,
+        ...relationships.map((allele_location_value, index) => ({
+          ...base,
+          id: index + 4,
+          allele_definition: { ...definition, allele_location_value },
+        })),
+      ]);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, {
+        geneSymbol: 'CYP2C19',
+        includeDefinitionVariants: true,
+      }),
+    );
+    expect(output.items).toEqual([
+      ...parents,
+      ...relationships.map((definitionVariants, index) => ({
+        ...base,
+        id: index + 4,
+        allele_definition: definition,
+        definitionVariants,
+      })),
+    ]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('keeps the variant projection on retries but probes exact existence without it', async () => {
+    const requests: URL[] = [];
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input);
+      requests.push(url);
+      return url.searchParams.get('name') === 'eq.*2'
+        ? source(
+            [
+              {
+                ...allele,
+                allele_definition: { ...allele.allele_definition, allele_location_value: [] },
+              },
+            ],
+            2,
+            1,
+          )
+        : Response.json([]);
+    });
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, {
+        geneSymbol: 'CYP2C19',
+        name: 'CYP2C19*2',
+        nameContains: ' ',
+        includeDefinitionVariants: true,
+        offset: 1,
+      }),
+    );
+    expect(
+      requests.map(({ searchParams }) =>
+        ['name', 'select', 'offset'].map((key) => searchParams.get(key)),
+      ),
+    ).toEqual([
+      ['eq.CYP2C19*2', variantSelect, '1'],
+      ['eq.CYP2C19*2', '*,allele_definition(*)', '0'],
+      ['eq.*2', variantSelect, '1'],
+    ]);
+    expect(output.effectiveQuery).toMatchObject({ name: '*2', includeDefinitionVariants: true });
+    expect(output.effectiveQuery).not.toHaveProperty('nameContains');
+    expect(output.items).toEqual([{ ...allele, definitionVariants: [] }]);
+    expect(output.provenance).toMatchObject({
+      rowVersions: [
+        { path: '/items/0', requestIndex: 2, version: 2 },
+        { path: '/items/0/allele_definition', requestIndex: 2, version: 8 },
+      ],
+    });
+  });
+  it('keeps past-end advice separate from substring and status misses', async () => {
+    vi.stubGlobal('fetch', async () => source([], 1));
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, {
+        geneSymbol: 'DPYD',
+        nameContains: '*2A',
+        clinicalFunctionalStatus: 'no function',
+        offset: 1,
+      }),
+    );
+    expect(output.notices).toEqual([
+      'Offset 1 is past the last row (total 1); retry with a smaller offset.',
+    ]);
+  });
   it('joins all frequency pages by exact gene and allele without synthesizing sparse values', async () => {
     const frequencies = Array.from({ length: 102 }, (_, index) => ({
       genesymbol: 'CYP2C19',

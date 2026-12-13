@@ -6,6 +6,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   AlleleSchema,
+  DefinitionVariantsSchema,
   emptyPageNotice,
   getCpicService,
   PopulationFrequencySchema,
@@ -29,29 +30,47 @@ const effectiveQuerySchema = z
       .string()
       .optional()
       .describe('Effective literal allele name after any supported gene-prefix fallback.'),
+    nameContains: z
+      .string()
+      .optional()
+      .describe('Trimmed literal fragment of the source allele name.'),
     clinicalFunctionalStatus: z
       .string()
       .optional()
       .describe('Trimmed case-insensitive literal clinical functional status.'),
+    includeDefinitionVariants: z
+      .boolean()
+      .describe('Whether defining variant rows were requested.'),
     includePopulationFrequencies: z
       .boolean()
       .describe('Whether complete population-frequency evidence was requested.'),
     ...paginationFields,
   })
   .describe('Effective allele selectors and page bounds.');
-/** Search source alleles and batch-enrich complete frequency rows. */
+/** Search source alleles with optional definition variants and population frequencies. */
 export const searchAllelesTool = tool('pgx_search_alleles', {
   title: 'Search alleles',
   description:
-    'Inspect CPIC allele function, evidence and definition metadata for geneSymbol. Set includePopulationFrequencies=true to join complete source frequencies. Name matches literally first, then a matching gene prefix before a star allele may be removed; clinicalFunctionalStatus matches literal text case-insensitively. Discover genes with pgx_list_reference. Definitions are metadata, not variant interpretation. Frequencies are source fractions; inferred frequencies are not observations and do not establish individual risk. Continue with page.nextOffset.',
+    'Inspect CPIC allele function and evidence for geneSymbol. Use name for an exact match or nameContains for a case-insensitive literal fragment such as *2A in DPYD. Only name retries a matching gene-prefixed star allele without its prefix. Filter by exact clinicalFunctionalStatus in any casing. Request definition variants or population frequencies independently. Definitions describe source alleles and cannot interpret patient variants. Frequencies are fractions. Inferred frequencies are not observations and do not establish individual risk. Discover genes with pgx_list_reference and continue with page.nextOffset.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     geneSymbol: geneSymbolSchema,
-    name: optionalTextSchema(500, 'Exact source allele name; blank means unset.'),
+    name: optionalTextSchema(
+      500,
+      'Exact source allele name. Omit when using nameContains. Blank means unset.',
+    ),
+    nameContains: optionalTextSchema(
+      500,
+      'Case-insensitive literal substring of the source allele name. Omit when using name. Blank means unset.',
+    ),
     clinicalFunctionalStatus: optionalTextSchema(
       100,
       'Case-insensitive literal source clinical functional status; blank means unset.',
     ),
+    includeDefinitionVariants: z
+      .boolean()
+      .default(false)
+      .describe('Include CPIC definition variants with available rsIDs and sequence locations.'),
     includePopulationFrequencies: z
       .boolean()
       .default(false)
@@ -62,17 +81,16 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     items: z
       .array(
         AlleleSchema.extend({
+          definitionVariants: DefinitionVariantsSchema,
           populationFrequencies: z
             .array(PopulationFrequencySchema)
             .optional()
             .describe(
               'Complete matching population-frequency rows when requested; empty when unavailable.',
             ),
-        }).describe('Source allele with optional population-frequency evidence.'),
+        }).describe('Source allele with optional definition variants and population frequencies.'),
       )
-      .describe(
-        'Complete source allele rows, embedded definitions and requested population frequencies.',
-      ),
+      .describe('Complete source alleles, embedded definitions and requested evidence.'),
     page: pageSchema,
     provenance: provenanceSchema,
   }),
@@ -82,9 +100,9 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A required selector is blank after normalization.',
+      when: 'geneSymbol is blank or both name and nameContains are set.',
       recovery:
-        'Call pgx_list_reference with topic input_formats, then retry this tool with only the selectors required for the chosen mode.',
+        'Supply a nonblank geneSymbol and at most one of name or nameContains. See pgx_list_reference topic input_formats.',
     },
     {
       reason: 'query_too_broad',
@@ -125,11 +143,16 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     const geneSymbol = input.geneSymbol.trim().toUpperCase();
     if (!geneSymbol) throw ctx.fail('invalid_selector');
     const name = optionalText(input.name);
+    const nameContains = optionalText(input.nameContains);
+    if (name !== undefined && nameContains !== undefined)
+      throw ctx.fail('invalid_selector', 'Choose either name or nameContains.');
     const clinicalFunctionalStatus = optionalText(input.clinicalFunctionalStatus);
     const effectiveQuery = {
       geneSymbol,
       ...(name !== undefined && { name }),
+      ...(nameContains !== undefined && { nameContains }),
       ...(clinicalFunctionalStatus !== undefined && { clinicalFunctionalStatus }),
+      includeDefinitionVariants: input.includeDefinitionVariants,
       includePopulationFrequencies: input.includePopulationFrequencies,
       limit: Math.min(input.limit, 100),
       offset: input.offset,
@@ -137,10 +160,9 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     return getCpicService().workflow(ctx, async (workflow) => {
       const { effectiveName, ...result } = await searchAlleles(workflow, effectiveQuery);
       if (effectiveName !== undefined) effectiveQuery.name = effectiveName;
-      const suppliedFilters = [
-        name !== undefined ? 'name' : '',
-        clinicalFunctionalStatus !== undefined ? 'clinicalFunctionalStatus' : '',
-      ].filter(Boolean);
+      const suppliedFilters = ['name', 'nameContains', 'clinicalFunctionalStatus'].filter((key) =>
+        Object.hasOwn(effectiveQuery, key),
+      );
       const notices = result.items.length
         ? []
         : [

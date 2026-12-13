@@ -5,7 +5,7 @@
 import { serializationError } from '@cyanheads/mcp-ts-core/errors';
 import type { CpicPageInfo, CpicWorkflow } from './cpic-service.js';
 import type { CpicFilter } from './query.js';
-import type { Drug, Guideline } from './records.js';
+import type { CpicRecord, Drug } from './records.js';
 
 /** Exact name or ID selector, reusable by recommendation workflows. */
 export interface DrugSelector {
@@ -22,8 +22,7 @@ export function resolveDrug(workflow: CpicWorkflow, selector: DrugSelector): Pro
 }
 
 /** Normalized discovery selectors. Identifier filters combine with AND. */
-export interface PairSearch {
-  atcId?: string | undefined;
+export type PairSearch = {
   cpicLevel?: string | undefined;
   drugId?: string | undefined;
   drugName?: string | undefined;
@@ -35,7 +34,7 @@ export interface PairSearch {
   provisional?: boolean | undefined;
   rxnormId?: string | undefined;
   usedForRecommendation?: string | undefined;
-}
+} & ({ atcId: string; atcMatch: 'exact' | 'prefix' } | { atcId?: never; atcMatch?: never });
 /** Search a pair page, then enrich all returned drug IDs in one bounded batch. */
 export async function searchPairs(workflow: CpicWorkflow, input: PairSearch) {
   const filters: CpicFilter[] = [];
@@ -60,9 +59,22 @@ export async function searchPairs(workflow: CpicWorkflow, input: PairSearch) {
       drugFilters.push({ column: 'drugid', operator: 'eq', value: input.drugId });
     if (input.rxnormId !== undefined)
       drugFilters.push({ column: 'rxnormid', operator: 'eq', value: input.rxnormId });
-    if (input.atcId !== undefined)
+    const prefix = input.atcMatch === 'prefix' ? input.atcId : undefined;
+    if (input.atcMatch === 'exact')
       drugFilters.push({ column: 'atcid', operator: 'contains', value: [input.atcId] });
-    const drugs = await workflow.scan('drug', { filters: drugFilters }, 500);
+    if (prefix !== undefined) drugFilters.push({ column: 'atcid', operator: 'isNotNull' });
+    const candidates = await workflow.scan(
+      'drug',
+      { filters: drugFilters, ...(prefix !== undefined && { projection: 'atc' }) },
+      500,
+    );
+    // CPIC also stores the literal NA, which must not contribute to class N.
+    const drugs =
+      prefix === undefined
+        ? candidates
+        : candidates.filter((drug) =>
+            drug.atcid?.some((code) => code !== 'NA' && code.startsWith(prefix)),
+          );
     if (drugs.length === 0)
       return {
         items: [],
@@ -100,13 +112,18 @@ export type GuidelineSelector =
   | { by: 'gene'; geneSymbol: string }
   | ({ by: 'drug' } & DrugSelector);
 
-/** Return the exact source guidelines linked to a resolved drug. */
-export async function findDrugGuidelines(workflow: CpicWorkflow, drug: Drug) {
+/** The no-table diagnostic only needs plain guidelines. Discovery embeds their citations. */
+export async function findDrugGuidelines(
+  workflow: CpicWorkflow,
+  drug: Drug,
+  options: { projection?: 'publications' } = {},
+) {
   const [direct, pairs] = await Promise.all([
     drug.guidelineid == null
       ? []
       : workflow
           .page('guideline', {
+            ...options,
             filters: [{ column: 'id', operator: 'eq', value: drug.guidelineid }],
             limit: 1,
           })
@@ -118,7 +135,7 @@ export async function findDrugGuidelines(workflow: CpicWorkflow, drug: Drug) {
   const urls = [
     ...new Set(pairs.flatMap((pair) => (pair.guidelineurl ? [pair.guidelineurl] : []))),
   ];
-  const linked = await findByBatches(workflow, 'guideline', 'url', urls, 25);
+  const linked = await findByBatches(workflow, 'guideline', 'url', urls, 25, options);
   return [...new Map([...direct, ...linked].map((record) => [record.id, record])).values()].sort(
     (a, b) => a.id - b.id,
   );
@@ -131,11 +148,13 @@ async function findByBatches<E extends 'drug' | 'guideline' | 'pair_view'>(
   column: string,
   values: readonly (string | number)[],
   batchSize: number,
+  options: { projection?: 'publications' } = {},
 ) {
   const rows = [];
   for (let offset = 0; offset < values.length; offset += batchSize) {
     rows.push(
       ...(await workflow.scan(endpoint, {
+        ...options,
         filters: [{ column, operator: 'in', value: values.slice(offset, offset + batchSize) }],
       })),
     );
@@ -158,7 +177,7 @@ function relatedPage<T>(rows: T[], { limit, offset }: { limit: number; offset: n
   };
 }
 
-async function guidelineRelations(workflow: CpicWorkflow, records: Guideline[]) {
+async function guidelineRelations(workflow: CpicWorkflow, records: CpicRecord<'guideline'>[]) {
   const urls = [...new Set(records.flatMap((record) => (record.url ? [record.url] : [])))];
   const [directDrugs, pairs] = await Promise.all([
     findByBatches(
@@ -204,7 +223,7 @@ export async function getGuideline(
   paging: { view: 'summary' | 'drugs' | 'pairs'; limit: number; offset: number },
 ) {
   const guidance = 'Call pgx_search_pairs to find a gene or drug and its guideline coverage.';
-  let source: { items: Guideline[]; page: CpicPageInfo };
+  let source: { items: CpicRecord<'guideline'>[]; page: CpicPageInfo };
   if (input.by === 'drug') {
     const candidates = await resolveDrug(workflow, input);
     const [drug, anotherDrug] = candidates;
@@ -219,9 +238,13 @@ export async function getGuideline(
         provenance: workflow.provenance(),
       };
     }
-    source = relatedPage(await findDrugGuidelines(workflow, drug), paging);
+    source = relatedPage(
+      await findDrugGuidelines(workflow, drug, { projection: 'publications' }),
+      paging,
+    );
   } else {
     source = await workflow.page('guideline', {
+      projection: 'publications',
       filters:
         input.by === 'id'
           ? [{ column: 'id', operator: 'eq', value: input.guidelineId }]
@@ -238,11 +261,17 @@ export async function getGuideline(
   const found = source.items.length > 0 || (source.page.total ?? 0) > 0;
   return {
     found,
-    guidelines: relations.map(({ record, drugs, pairs }) => ({
-      record,
-      drugCount: drugs.length,
-      pairCount: pairs.length,
-    })),
+    guidelines: relations.map(({ record, drugs, pairs }) => {
+      // Preserve the workflow's object identities for both guideline and publication versions.
+      const { publications } = record;
+      delete record.publications;
+      return {
+        record,
+        ...(publications !== undefined && { publications }),
+        drugCount: drugs.length,
+        pairCount: pairs.length,
+      };
+    }),
     ...(drugs && { drugs: drugs.items }),
     ...(pairs && { pairs: pairs.items }),
     page: drugs?.page ?? pairs?.page ?? source.page,

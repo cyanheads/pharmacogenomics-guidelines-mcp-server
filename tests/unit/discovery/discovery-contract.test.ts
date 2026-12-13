@@ -6,6 +6,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { Parser } from 'commonmark';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
 import { pgxGetGuideline } from '@/mcp-server/tools/definitions/pgx-get-guideline.tool.js';
 import { pgxListReference } from '@/mcp-server/tools/definitions/pgx-list-reference.tool.js';
 import { pgxSearchPairs } from '@/mcp-server/tools/definitions/pgx-search-pairs.tool.js';
@@ -125,6 +126,95 @@ afterEach(() => {
 });
 
 describe('pgx_search_pairs', () => {
+  it('matches any ATC entry once, including class records but excluding NA', async () => {
+    const member = { ...drug, atcid: ['A01AA01', 'N06AB04', 'N06AB05'] };
+    const requests = network((url) => {
+      if (url.pathname === '/v1/pair_view') return source([pair], 3, 1);
+      if (url.searchParams.has('drugid')) return source([member]);
+      return source([
+        { drugid: 'C', name: 'class', atcid: ['N'] },
+        member,
+        { drugid: 'E', name: 'empty', atcid: [] },
+        { drugid: 'M', name: 'missing' },
+        { drugid: 'X', name: 'null', atcid: null },
+        { drugid: 'Y', name: 'other', atcid: ['NA', 'A01AA01'] },
+      ]);
+    });
+    const output = twin(
+      await runToolContract(pgxSearchPairs, { atcId: ' aTc:n ', limit: 1, offset: 1 }),
+    );
+    expect(Object.fromEntries(requests[0]!.searchParams)).toMatchObject({
+      select: 'drugid,name,atcid',
+      atcid: 'not.is.null',
+      offset: '0',
+    });
+    expect(Object.fromEntries(requests[1]!.searchParams)).toMatchObject({
+      drugid: 'in.("C","D1")',
+      offset: '1',
+      cpiclevel: 'neq.Retired',
+    });
+    expect(requests[2]?.searchParams.get('select')).toBe('*');
+    expect(output).toMatchObject({
+      effectiveQuery: { atcId: 'N', atcMatch: 'prefix' },
+      items: [{ ...pair, drug: member }],
+      page: { total: 3, returned: 1, nextOffset: 2 },
+      provenance: { rowVersions: [{ path: '/items/0/drug', requestIndex: 2, version: 2 }] },
+    });
+  });
+  it('intersects identifiers before prefix matching and never falls back to the name', async () => {
+    const requests = network(() => source([drug]));
+    const output = twin(
+      await runToolContract(pgxSearchPairs, {
+        atcId: 'N06AB0',
+        drugId: 'D1',
+        rxnormId: 'RxNorm:2556',
+        drugName: 'Drug',
+      }),
+    );
+    expect(requests).toHaveLength(1);
+    expect(Object.fromEntries(requests[0]!.searchParams)).toMatchObject({
+      drugid: 'eq.D1',
+      rxnormid: 'eq.2556',
+      atcid: 'not.is.null',
+    });
+    expect(output).toMatchObject({
+      items: [],
+      effectiveQuery: { atcMatch: 'prefix' },
+      page: { total: 0, nextOffset: null },
+      notices: expect.arrayContaining([expect.stringContaining('No gene–drug pairs matched')]),
+    });
+  });
+  it('matches the last drug at the scan cap and preserves past-end pair totals', async () => {
+    const requests = network((url) => {
+      if (url.pathname === '/v1/pair_view') return source([], 2);
+      const offset = Number(url.searchParams.get('offset'));
+      return source(
+        Array.from({ length: Math.min(101, 500 - offset) }, (_, i) => ({
+          drugid: String(offset + i),
+          name: 'drug',
+          atcid: [offset + i === 499 ? 'N06AB04' : 'A01AA01'],
+        })),
+        500,
+        offset,
+      );
+    });
+    const output = twin(await runToolContract(pgxSearchPairs, { atcId: 'N06AB', offset: 2 }));
+    expect(requests.at(-1)?.searchParams.get('drugid')).toBe('in.("499")');
+    expect(output).toMatchObject({
+      page: { total: 2, returned: 0, nextOffset: null },
+      notices: expect.arrayContaining([expect.stringContaining('past the last row')]),
+    });
+  });
+  it('keeps literal NA membership and blank identifiers distinct', async () => {
+    const requests = network(() => source([]));
+    const literal = twin(await runToolContract(pgxSearchPairs, { atcId: ' ATC:na ' }));
+    expect(literal.effectiveQuery).toMatchObject({ atcId: 'NA', atcMatch: 'exact' });
+    expect(requests[0]?.searchParams.get('atcid')).toBe('cs.{"NA"}');
+    const blank = twin(await runToolContract(pgxSearchPairs, { atcId: ' ' }));
+    expect(requests[1]?.pathname).toBe('/v1/pair_view');
+    expect(blank.effectiveQuery).not.toHaveProperty('atcId');
+    expect(blank.effectiveQuery).not.toHaveProperty('atcMatch');
+  });
   it('combines identifiers with AND, normalizes prefixes, escapes literal patterns and batches drugs', async () => {
     const requests = network((url) =>
       url.pathname.endsWith('/drug') ? source([drug]) : source([pair, { ...pair, pairid: 2 }]),
@@ -166,7 +256,7 @@ describe('pgx_search_pairs', () => {
       shown: 2,
       cap: 25,
       truncated: false,
-      effectiveQuery: { geneSymbol: 'G', rxnormId: '32968', atcId: 'B01AC04' },
+      effectiveQuery: { geneSymbol: 'G', rxnormId: '32968', atcId: 'B01AC04', atcMatch: 'exact' },
     });
   });
   it.each([{ includeRetired: true }, { cpicLevel: 'Retired' }] as const)(
@@ -197,6 +287,72 @@ describe('pgx_search_pairs', () => {
 });
 
 describe('pgx_get_guideline', () => {
+  it.each(['summary', 'drugs', 'pairs'] as const)(
+    'retains ordered sparse citations and their origins in %s',
+    async (view) => {
+      const publications = [
+        { id: 8, year: 2016, pmid: '002', doi: null, title: clinicalText, version: 7 },
+        { id: 9, year: 2013, url: 'https://example.org/paper.pdf', version: 4 },
+      ];
+      const requests = network((url) =>
+        source(url.pathname === '/v1/guideline' ? [{ ...guideline, publications }] : []),
+      );
+      const result = await runToolContract(pgxGetGuideline, { by: 'id', guidelineId: 1, view });
+      const output = twin(result);
+      expect(requests[0]?.searchParams.get('select')).toContain('publications:publication(');
+      expect(output.guidelines).toEqual([
+        { record: guideline, publications, drugCount: 0, pairCount: 0 },
+      ]);
+      expect(output.provenance).toMatchObject({
+        rowVersions: expect.arrayContaining([
+          { path: '/guidelines/0/record', version: 3, requestIndex: 0 },
+          { path: '/guidelines/0/publications/0', version: 7, requestIndex: 0 },
+          { path: '/guidelines/0/publications/1', version: 4, requestIndex: 0 },
+        ]),
+      });
+      expect(JSON.stringify(result.content)).toContain('](<https://example.org/paper.pdf>)');
+    },
+  );
+  it('keeps missing, null and empty publication lists distinct on gene lookups', async () => {
+    const requests = network((url) =>
+      source(
+        url.pathname === '/v1/guideline'
+          ? [
+              guideline,
+              { ...guideline, id: 2, publications: null },
+              { ...guideline, id: 3, publications: [] },
+            ]
+          : [],
+      ),
+    );
+    const output = twin(await runToolContract(pgxGetGuideline, { by: 'gene', geneSymbol: 'G' }));
+    expect(requests[0]?.searchParams.get('select')).toContain('publications:publication(');
+    expect(output.guidelines).toStrictEqual([
+      { record: guideline, drugCount: 0, pairCount: 0 },
+      { record: { ...guideline, id: 2 }, publications: null, drugCount: 0, pairCount: 0 },
+      { record: { ...guideline, id: 3 }, publications: [], drugCount: 0, pairCount: 0 },
+    ]);
+  });
+  it('keeps both no-table diagnostic lookups free of citation joins', async () => {
+    const requests = network((url) => {
+      switch (url.pathname) {
+        case '/v1/drug':
+          return source([drug]);
+        case '/v1/pair_view':
+          return source([pair]);
+        case '/v1/guideline':
+          return source([guideline]);
+        default:
+          return source([]);
+      }
+    });
+    const result = await runToolContract(getRecommendationsTool, { mode: 'drug', drugId: 'D1' });
+    expect(result.structuredContent).toMatchObject({
+      notices: expect.arrayContaining([expect.stringContaining(guideline.url)]),
+    });
+    const lookups = requests.filter((url) => url.pathname === '/v1/guideline');
+    expect(lookups.map((url) => url.searchParams.get('select'))).toEqual(['*', '*']);
+  });
   it('unions exact drug relations before paging guideline summaries', async () => {
     const { secondGuideline } = joinedGuidelineSource();
     for (const [offset, record] of [guideline, secondGuideline].entries()) {
@@ -221,6 +377,14 @@ describe('pgx_get_guideline', () => {
       found: true,
       guidelines: [{ record: secondGuideline, drugCount: 2, pairCount: 3 }],
     });
+  });
+  it('requests publications on both direct and pair-linked drug lookups', async () => {
+    const { requests } = joinedGuidelineSource();
+    twin(await runToolContract(pgxGetGuideline, { by: 'drug', drugId: 'D1' }));
+    const lookups = requests.filter((url) => url.pathname === '/v1/guideline');
+    expect(lookups).toHaveLength(2);
+    for (const url of lookups)
+      expect(url.searchParams.get('select')).toContain('publications:publication(');
   });
   it('counts canonical drugs once and pages pair-only drugs in stable ID order', async () => {
     const { secondDrug, secondGuideline, requests } = joinedGuidelineSource();
@@ -402,9 +566,11 @@ describe('pgx_list_reference', () => {
           limit: 101,
         }),
       );
+      const verificationDate = topic === 'input_formats' ? '2026-12-13' : '2026-10-19';
       expect(output).toMatchObject({
         page: { offset: 0, limit: 100, nextOffset: null },
-        provenance: { verificationDate: '2026-10-19', requestUrls: [] },
+        provenance: { verificationDate, requestUrls: [] },
+        notices: [expect.stringContaining(verificationDate)],
         truncated: false,
       });
       expect(output.provenance).not.toHaveProperty('accessedAt');
@@ -593,7 +759,10 @@ describe('bounded discovery scans', () => {
       expect(JSON.stringify(result.content)).not.toContain('"guidelines"');
     },
   );
-  it.each([{ tool: pgxSearchPairs, input: { drugId: 'D1' }, cap: 500, endpoint: 'drug' }])(
+  it.each([
+    { tool: pgxSearchPairs, input: { drugId: 'D1' }, cap: 500, endpoint: 'drug' },
+    { tool: pgxSearchPairs, input: { atcId: 'C10AA' }, cap: 500, endpoint: 'drug' },
+  ])(
     'fails rather than returning a partial $endpoint scan',
     async ({ tool, input, cap, endpoint }) => {
       network((url) => {
@@ -675,6 +844,11 @@ describe('discovery source failure boundaries', () => {
       code: JsonRpcErrorCode.SerializationError,
     },
     {
+      name: 'malformed nested citation',
+      response: () => source([{ ...guideline, publications: [{ pmid: 123 }] }]),
+      code: JsonRpcErrorCode.SerializationError,
+    },
+    {
       name: 'endpoint 404',
       response: () => Response.json({ code: '42P01' }, { status: 404 }),
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -716,6 +890,10 @@ describe('discovery source failure boundaries', () => {
       'pgx_lookup_diplotype',
       'pgx_get_recommendations',
       'pgx_search_alleles',
+      'atcId',
+      'publications',
+      'nameContains',
+      'includeDefinitionVariants',
     ])
       expect(JSON.stringify(output.items)).toContain(name);
   });

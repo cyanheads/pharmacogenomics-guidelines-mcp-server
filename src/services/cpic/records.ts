@@ -77,6 +77,29 @@ export const GuidelineSchema = z
     clinpgxid: text,
   })
   .describe('Source guideline record.');
+/** Guideline papers in CPIC order, with string identifiers and sparse bibliographic fields. */
+export const PublicationsSchema = z
+  .array(
+    z
+      .looseObject({
+        id: integer,
+        title: text,
+        year: integer,
+        month: integer,
+        journal: text,
+        pmid: text.describe('PubMed identifier as published.'),
+        pmcid: text.describe('PubMed Central identifier as published.'),
+        doi: text,
+        url: text,
+        version: integer,
+      })
+      .describe('Source guideline citation.'),
+  )
+  .nullable()
+  .optional()
+  .describe(
+    'Guideline publications, newest year first. An absent or null relationship is unknown.',
+  );
 /** Evaluated gene–drug pair view, retaining source labels. */
 export const PairSchema = z
   .looseObject({
@@ -171,7 +194,14 @@ const recommendationFields = {
   lookupkey: values.describe(
     'Gene-to-required-key map: phenotype, activity score, or allele status according to gene lookup method.',
   ),
-  implications: values,
+  implications: z
+    .union([
+      z.string().describe('Source text without a gene key.'),
+      GeneValueMapSchema,
+      z.null().describe('The source explicitly returned null.'),
+    ])
+    .optional()
+    .describe('Source implications as plain text or a map keyed by gene.'),
   drugrecommendation: text,
   classification: text.describe(
     'Source recommendation classification, as defined by its guideline supplement.',
@@ -243,6 +273,40 @@ export const AlleleDefinitionSchema = z
     structuralvariation: flag,
   })
   .describe('Source allele definition metadata.');
+/** Source locations defining an allele. A missing relationship does not establish an empty list. */
+export const DefinitionVariantsSchema = z
+  .array(
+    z
+      .looseObject({
+        alleledefinitionid: integer,
+        locationid: integer,
+        variantallele: text.describe(
+          'Source allele code at this location, including ambiguity codes.',
+        ),
+        version: integer,
+        sequence_location: z
+          .looseObject({
+            id: integer,
+            genesymbol: text,
+            name: text,
+            dbsnpid: text.describe('Source dbSNP identifier, when known.'),
+            chromosomelocation: text.describe(
+              'Chromosome notation as published, without an inferred accession.',
+            ),
+            genelocation: text,
+            proteinlocation: text,
+            position: integer.describe('Source start position, when known.'),
+            version: integer,
+          })
+          .nullable()
+          .optional()
+          .describe('Source sequence location, null or omitted.'),
+      })
+      .describe('Allele definition at one sequence location.'),
+  )
+  .nullable()
+  .optional()
+  .describe('Requested definition variants. An absent or null relationship is unknown.');
 /** Allele evidence rows and their verified definition embed. */
 export const AlleleSchema = z
   .looseObject({
@@ -285,13 +349,19 @@ export const PopulationFrequencySchema = z
 export const recordSchemas = {
   pair_view: PairSchema,
   drug: DrugSchema,
-  guideline: GuidelineSchema,
+  guideline: GuidelineSchema.extend({ publications: PublicationsSchema }),
   gene: GeneSchema,
   gene_result: GeneResultSchema,
   diplotype: DiplotypeSchema,
   recommendation: RecommendationSchema,
   test_alert: TestAlertSchema,
-  allele: AlleleSchema,
+  allele: AlleleSchema.extend({
+    allele_definition: AlleleDefinitionSchema.extend({
+      allele_location_value: DefinitionVariantsSchema,
+    })
+      .nullable()
+      .optional(),
+  }),
   population_frequency_view: PopulationFrequencySchema,
   'rpc/recommendation_lookup': RecommendationLookupSchema,
 } as const;

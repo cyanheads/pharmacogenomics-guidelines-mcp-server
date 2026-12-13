@@ -45,7 +45,7 @@ export const staticProvenanceSchema = z
   })
   .describe('Static vocabulary source attribution.');
 /** Static vocabulary attribution without an upstream request. */
-export function staticProvenance() {
+export function staticProvenance(verificationDate: string) {
   return {
     source: 'CPIC Database' as const,
     primarySourceUrl: 'https://www.clinpgx.org/' as const,
@@ -54,6 +54,6 @@ export function staticProvenance() {
     licenseUrl: 'https://github.com/cpicpgx/cpic-data/blob/master/LICENSE.md',
     policyUrl: 'https://www.clinpgx.org/page/dataUsagePolicy',
     rowVersions: [],
-    verificationDate: '2026-10-19',
+    verificationDate,
   };
 }

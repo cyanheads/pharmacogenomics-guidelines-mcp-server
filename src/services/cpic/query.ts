@@ -69,14 +69,28 @@ export type CpicFilter = { column: string } & (
   | { operator: 'substring' | 'iexact'; value: string }
   | { operator: 'in'; value: readonly (string | number)[] }
   | { operator: 'contains'; value: readonly string[] | Record<string, string> }
-  | { operator: 'isNotNull'; column: 'lookupkey->>HLA-A' | 'lookupkey->>HLA-B' }
+  | { operator: 'isNotNull'; column: 'lookupkey->>HLA-A' | 'lookupkey->>HLA-B' | 'atcid' }
 );
+const projections = {
+  atc: { endpoint: 'drug', select: 'drugid,name,atcid' },
+  publications: {
+    endpoint: 'guideline',
+    select: '*,publications:publication(id,title,year,month,journal,pmid,pmcid,doi,url,version)',
+  },
+  definitionVariants: {
+    endpoint: 'allele',
+    select: '*,allele_definition(*,allele_location_value(*,sequence_location(*)))',
+  },
+} as const;
+
 /** Internal query arguments; the endpoint fixes select and stable ordering. */
 export interface CpicQuery {
+  alertPhenotype?: { gene: string; phenotype: string; scores: readonly string[] };
   diplotypeLookup?: DiplotypeKey;
   filters?: readonly CpicFilter[];
   limit?: number;
   offset?: number;
+  projection?: keyof typeof projections;
 }
 
 /** Quote a PostgREST list/array element, escaping quotation and backslash. */
@@ -122,14 +136,25 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
     });
   }
   const url = new URL(endpoint, 'https://api.cpicpgx.org/v1/');
-  url.searchParams.set(
-    'select',
+  const projection = query.projection && projections[query.projection];
+  if (
+    (projection && endpoint !== projection.endpoint) ||
+    (query.alertPhenotype && endpoint !== 'test_alert')
+  ) {
+    throw validationError('Unsupported CPIC query for this endpoint.', {
+      reason: 'invalid_selector',
+      retryable: false,
+    });
+  }
+  const select =
     endpoint === 'recommendation'
       ? '*,guideline(*),drug(*)'
       : endpoint === 'allele'
         ? '*,allele_definition(*)'
-        : '*',
-  );
+        : '*';
+  url.searchParams.set('select', projection?.select ?? select);
+  if (query.projection === 'publications')
+    url.searchParams.set('publications.order', 'year.desc.nullslast,id.asc');
   url.searchParams.set('order', orders[endpoint]);
   url.searchParams.set('limit', String(limit));
   url.searchParams.set('offset', String(offset));
@@ -141,6 +166,16 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
       });
     }
     url.searchParams.append(filter.column, expression(filter));
+  }
+  if (query.alertPhenotype) {
+    const { gene, phenotype, scores } = query.alertPhenotype;
+    // PostgREST parses OR operands before JSON, so quote the entire object as one literal.
+    const operand = (value: string) => quoteLiteral(JSON.stringify({ [gene]: value }));
+    const alternatives = [
+      `phenotype.cs.${operand(phenotype)}`,
+      ...scores.map((score) => `activityscore.cs.${operand(score)}`),
+    ];
+    url.searchParams.set('or', `(${alternatives.join(',')})`);
   }
   if (query.diplotypeLookup !== undefined) {
     if (endpoint !== 'rpc/recommendation_lookup') {

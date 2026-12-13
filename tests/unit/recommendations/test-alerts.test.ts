@@ -297,6 +297,122 @@ it('supports phenotype and decimal score matching for source ACTIVITY_SCORE gene
   ).toMatchObject({ alerts: [rows[1]] });
 });
 
+it('honors an explicit alert phenotype even when the score label is absent from gene results', async () => {
+  const direct = {
+    ...alert(1, { CYP2D6: '>2.25' }),
+    phenotype: { CYP2D6: 'Ultrarapid Metabolizer' },
+    activityscore: { CYP2D6: '>2.25' },
+  };
+  upstream({
+    alerts: [direct],
+    references: [reference('CYP2D6', 'Ultrarapid Metabolizer', '≥3.0')],
+  });
+  expect(
+    await success({
+      mode: 'results',
+      view: 'test_alerts',
+      geneSymbol: 'CYP2D6',
+      phenotype: 'Ultrarapid Metabolizer',
+    }),
+  ).toMatchObject({ alerts: [direct] });
+});
+
+it.each(['drug', 'results'] as const)(
+  'matches every source score only for missing per-gene alert phenotypes in %s mode',
+  async (mode) => {
+    const scoreRow = (id: number, score: string, key = score) => ({
+      ...alert(id, { CYP2C9: key }),
+      phenotype: {},
+      activityscore: { CYP2C9: score },
+    });
+    const zero = scoreRow(1, '0.0', '0');
+    const half = { ...scoreRow(2, '0.5'), phenotype: null };
+    const partial = {
+      ...alert(3, { CYP2C9: '0.5', SLCO1B1: 'Normal' }),
+      phenotype: { SLCO1B1: 'Normal' },
+      activityscore: { CYP2C9: '0.5' },
+      alerttext: ['withheld'],
+    };
+    const { calls } = upstream({
+      alerts: [
+        zero,
+        half,
+        partial,
+        scoreRow(4, '0.5', '0.0'),
+        { ...scoreRow(5, '0.5'), phenotype: { CYP2C9: 'Normal' } },
+        scoreRow(6, 'No Result'),
+        scoreRow(7, '1.5'),
+        { ...scoreRow(8, '0.0'), activityscore: {} },
+        { ...zero, id: 9, drugid: 'D2' },
+      ],
+      references: [
+        reference('CYP2C9', 'Poor', '0.0'),
+        reference('CYP2C9', 'Poor', '0.5'),
+        reference('CYP2C9', 'Normal', '1.5'),
+        reference('SLCO1B1', 'Normal'),
+        reference('SLCO1B1', 'Low'),
+      ],
+    });
+    const query = { mode, view: 'test_alerts' as const, drugId: 'D1' };
+    const scalar = { ...query, geneSymbol: 'CYP2C9', phenotype: 'poor' };
+    const result = await success({ ...scalar, limit: 1 });
+    expect(result).toMatchObject({
+      status: 'matched',
+      effectiveQuery: scalar,
+      alerts: [zero],
+      page: { total: 2, nextOffset: 1 },
+      incompleteAlerts: [{ testAlertId: 3, missingGenes: ['SLCO1B1'] }],
+      incompletePage: { total: 1 },
+      provenance: { rowVersions: [{ path: '/alerts/0', version: 3 }] },
+    });
+    expect(JSON.stringify(result)).not.toContain('withheld');
+    const scans = calls.filter((url) => url.pathname.endsWith('/test_alert'));
+    expect(scans).toHaveLength(1);
+    expect(scans[0]?.searchParams.has('or')).toBe(mode === 'results');
+    expect(await success({ ...scalar, offset: 1, incompleteOffset: 1 })).toMatchObject({
+      alerts: [half],
+      incompleteAlerts: [],
+      incompletePage: { total: 1, nextOffset: null },
+    });
+    for (const value of ['Normal', 'Low']) {
+      const panel = await success({
+        ...query,
+        geneResults: {
+          CYP2C9: { kind: 'phenotype', value: 'Poor' },
+          SLCO1B1: { kind: 'phenotype', value },
+        },
+      });
+      expect(panel).toMatchObject({
+        alerts: value === 'Normal' ? [zero, half, partial] : [zero, half],
+        incompleteAlerts: [],
+      });
+    }
+  },
+);
+
+it('keeps threshold and n/a labels literal and only matches scores linked to the phenotype', async () => {
+  const rows = ['≥3.0', '3.0', '≥3', 'n/a', 'No Result'].map((score, i) => ({
+    ...alert(i + 1, { CYP2D6: score }),
+    phenotype: {},
+    activityscore: { CYP2D6: score },
+  }));
+  upstream({
+    alerts: rows,
+    references: [
+      reference('CYP2D6', 'Ultrarapid', '≥3.0'),
+      reference('CYP2D6', 'Indeterminate', 'n/a'),
+      reference('CYP2D6', 'Unscored'),
+    ],
+  });
+  const query = { mode: 'results' as const, view: 'test_alerts' as const, geneSymbol: 'CYP2D6' };
+  expect(await success({ ...query, phenotype: 'Ultrarapid' })).toMatchObject({ alerts: [rows[0]] });
+  expect(await success({ ...query, phenotype: 'Indeterminate' })).toMatchObject({
+    alerts: [rows[3]],
+  });
+  expect(await success({ ...query, phenotype: 'Unscored' })).toMatchObject({ status: 'no_match' });
+  await failure({ ...query, phenotype: 'No Result' }, 'unsupported_gene_result');
+});
+
 it('fails closed on scan overflow and source shape failures at the HTTP seam', async () => {
   upstream({
     alerts: Array.from({ length: 2001 }, (_, i) => alert(i + 1)),
@@ -368,6 +484,20 @@ it.each([undefined, 'test_alerts'] as const)(
     expect(calls.map((url) => url.pathname)).toEqual(['/v1/gene', '/v1/gene']);
   },
 );
+
+it('points unresolved genotypes to the allele name substring selector', async () => {
+  upstream({ diplotypes: [] });
+  const result = await success({
+    mode: 'genotype',
+    view: 'test_alerts',
+    genotype: { CYP2D6: '*1/*999' },
+  });
+  expect(result).toMatchObject({
+    status: 'unresolved',
+    geneResolutions: [{ guidance: expect.stringContaining('nameContains') }],
+    notices: [expect.stringContaining('nameContains')],
+  });
+});
 
 it('uses source lookup keys for genotype alerts without requiring RPC-only allele counts', async () => {
   const resolved = diplotype('CYP2C19', '*1/*2', 'Poor');
