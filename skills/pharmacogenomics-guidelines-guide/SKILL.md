@@ -3,15 +3,15 @@ name: pharmacogenomics-guidelines-guide
 description: Turn a patient's pharmacogenomic results (star-allele diplotypes, HLA allele statuses, activity scores, phenotypes) into CPIC recommendations with the pgx_* tools, and find every drug a gene result affects. Use when a task gives a lab PGx result, names a gene–drug pair, or asks what CPIC says about a drug for a genotype.
 license: Apache-2.0
 metadata:
-  author: cyanheads
-  version: "1.0"
+  author: "cyanheads"
+  version: "1.1"
 ---
 
 ## Scope
 
 CPIC guideline data from the public CPIC Database, with ClinPGx testing labels: evaluated gene–drug pairs, guidelines, allele function and frequency, diplotype translation, recommendations, and example CDS alert text. Keyless.
 
-- Drugs are the generic names CPIC uses (`clopidogrel`). Brand names match nothing, not even as a substring of a pair search: resolve a brand to its generic ingredient with an RxNorm source first.
+- Resolve brand names to generic ingredients with an RxNorm source before searching. For example, a pair search for `Plavix` returns no matches. Use `clopidogrel` for that ingredient.
 - The `genes` topic of `pgx_list_reference` lists every gene CPIC curates, including many that drive no recommendation: ABCB1 has evaluated pairs and none used for a recommendation. Which drugs a gene changes comes from `pgx_search_pairs` with `usedForRecommendation: "Yes"`.
 - Supplied genotypes travel to the CPIC API inside request URLs, and those URLs come back in `provenance.requestUrls`. On a shared hosted endpoint they also pass through that server; for identifiable patient data, run a local instance.
 
@@ -21,7 +21,7 @@ CPIC guideline data from the public CPIC Database, with ClinPGx testing labels: 
 |:--|:--|
 | Gene symbol | `pgx_list_reference` topic `genes`; case-insensitive, punctuation kept (`HLA-B`) |
 | `lookupmethod` | The same `genes` row; it fixes the result kind a gene accepts |
-| `drugId` | `pgx_search_pairs` `drugid`, form `RxNorm:<digits>`; the `rxnormId` filter takes the bare ingredient RxCUI |
+| `drugId` | Copy `pgx_search_pairs` `drugid` verbatim. For an RxNorm ingredient, `rxnormId` also accepts the bare RxCUI |
 | Exact `drugName` | `pgx_search_pairs` `drugname`. Recommendations and guideline lookups need the whole name; a fragment returns `no_match` or `found: false` |
 | Gene result value | `pgx_list_reference` topic `phenotypes` (`result`, `activityscore`), or the `lookupkey` from `pgx_lookup_diplotype` |
 | Source population | The `population` values of a drug-mode browse, or the notice a population mismatch returns |
@@ -66,4 +66,8 @@ Diplotype notation, for `pgx_lookup_diplotype` and genotype mode:
 
 **A gene's full drug picture.** Run the patient's result through genotype or results mode across drugs, then list the gene's pairs with `pgx_search_pairs` (`usedForRecommendation: "Yes"`). Check both `items` and `incompleteDrugs` for each drug. A drug can have matched rows and other rows that still require a gene or allele result. A drug in neither has no tabulated row for this result: its guideline has no tabulated rows (consult the link), or its rows skip this result. A drug-mode browse of it shows which.
 
-**Finding a source allele name.** Search by gene with `pgx_search_alleles` and follow `page.nextOffset`. Narrow by exact `name` or case-insensitive `clinicalFunctionalStatus`, such as `no function`. When you need population-specific evidence, request `includePopulationFrequencies: true` for the alleles of interest.
+**Finding a source allele name.** If a DPYD lab report says `*2A`, search that fragment with `pgx_search_alleles` using `nameContains`. Follow `page.nextOffset` and check the full names before passing one into a diplotype. Use exact `name` once you know the spelling. Narrow by `clinicalFunctionalStatus` such as `no function` or request population evidence with `includePopulationFrequencies: true`.
+
+**Checking panel coverage.** Request `includeDefinitionVariants: true` for the alleles of interest. Compare each `sequence_location.dbsnpid` with the panel. For a chromosome position, get the gene’s `chromosequenceid` from `pgx_list_reference` and confirm the reference sequence agrees with the panel before comparing coordinates. A missing rsID alone tells you nothing about coverage.
+
+**Citing a guideline for a drug class.** Search `pgx_search_pairs` by ATC prefix, for example `N06AB`. Use the returned drug IDs with `pgx_get_guideline`. Check each guideline’s `publications` for the original and any updates. The PMIDs on a pair describe that pair’s evidence and can differ from the guideline bibliography.

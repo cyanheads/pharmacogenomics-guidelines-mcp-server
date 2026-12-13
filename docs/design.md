@@ -11,7 +11,7 @@
 | `pgx_search_alleles` | Inspect allele function, evidence, definitions, and population frequencies. | gene symbol, allele name, functional status |
 | `pgx_list_reference` | List genes, phenotypes, classifications, and input conventions. | `topic`, optional gene |
 
-All six have `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true`; omit `destructiveHint`. Reference topics share one tool, including its offline vocabulary topics. No resources, prompts, app tools, writes, or confirmation round trips: the tools cover the complete lookup workflow.
+All six have `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true`; omit `destructiveHint`. Reference topics share one tool, including its offline vocabulary topics. The published guide is available as an MCP skill resource. All lookups use tools. There are no prompts, app tools, writes or confirmation round trips.
 
 ## Overview and user goals
 
@@ -26,7 +26,7 @@ Expose the public keyless CPIC Database PostgREST API for pharmacists, pharmacog
 ## Requirements
 
 - Sole upstream: `https://api.cpicpgx.org/v1/`; GET only, including its read-only RPC. No patient records, identifiers, persistent genotype storage, mirror, or analytical workspace.
-- Support STDIO and Streamable HTTP; declare `sessionMode: 'stateless'`. No hosted endpoint claim or remote configuration. No source key or authentication configuration.
+- Support STDIO and Streamable HTTP with `sessionMode: 'stateless'`. The public endpoint is `https://pharmacogenomics-guidelines.caseyjhand.com/mcp`. CPIC requires no source key.
 - Preserve source strings, nulls, empty objects/arrays, spelling, numeric values, case, whitespace, line breaks, populations, classification, and `n/a`. Do not paraphrase clinical text or calculate activity scores from allele function.
 - Never assume an omitted gene is normal, negative, or indeterminate. Never infer an HLA negative result from another allele's absence. Explicit `Indeterminate` is a supplied source value, distinct from missing input.
 - Attribute CPIC and ClinPGx, include publication PMIDs where available, source URLs, access timestamp, and each available upstream record version. The API version `v1` is not a database release or freshness guarantee.
@@ -45,11 +45,11 @@ Guideline responses include the same caveat. Recommendation rows retain `guideli
 
 ### Input normalization
 
-Trim outer whitespace on input only; optional blank strings become unset before validation. Gene symbols uppercase, with exact matching thereafter; preserve punctuation such as the HLA hyphen. Reject map keys that collide after normalization rather than overwriting one gene result. Resolve drug names case-insensitively; exact-name workflows do not pick the first substring match. Search names use literal case-insensitive substring matching through `imatch` with escaped PostgreSQL regex syntax; exact case-insensitive names add start/end anchors. Scalar `eq`/`neq` values are unquoted; quote and escape only list/array elements. Build parameters with `URLSearchParams`, never accept arbitrary filters/select/URLs.
+Trim outer whitespace on input only; optional blank strings become unset before validation. Gene symbols uppercase, with exact matching thereafter; preserve punctuation such as the HLA hyphen. Reject map keys that collide after normalization rather than overwriting one gene result. Resolve drug names case-insensitively; exact-name workflows do not pick the first substring match. Search names use literal case-insensitive substring matching through `imatch` with escaped PostgreSQL regex syntax; exact case-insensitive names add start/end anchors. Scalar `eq`/`neq` values are unquoted; quote and escape list/array elements and each JSON operand inside a PostgREST `or` expression. Build parameters with `URLSearchParams`, never accept arbitrary filters/select/URLs.
 
 Use flat `z.object()` input roots for all six tools. Mode tools advertise an enum discriminator and optional mode-specific fields; the discriminator's description names each mode's required inputs. Validate exclusive selectors and mode-specific requirements in the handler with a declared `invalid_selector`/ValidationError contract before calling the service. Reject mixed-mode arguments, both drug selectors, both scalar result selectors, and scalar results combined with `geneResults`; do not silently strip or ignore them. The framework accepts discriminated-union roots, but Claude clients flatten them to the first branch, hiding other workflows. Nested tagged `geneResults` values remain discriminated unions. Every schema field has `.describe()`.
 
-`rxnormId` accepts decimal digits or case-insensitive `RxNorm:` plus digits and normalizes to digits for `/drug?rxnormid=eq.…`. `drugId` accepts the exact source ID returned by discovery. `atcId` accepts optional `ATC:` prefix, uppercase letters/digits (1–7 characters), matching membership in `atcid` with `cs.{…}`; it is an exact code, not a hierarchy expansion. Reject malformed identifiers rather than guessing mappings. Numeric activity scores may arrive as number or decimal string; compare exact decimal numeric equivalence only among source score values (thus `1` matches `1.0`); never map a phenotype to a score or collapse inequality/range labels. Preserve the source score in output.
+`rxnormId` accepts decimal digits or case-insensitive `RxNorm:` plus digits and normalizes to digits for `/drug?rxnormid=eq.…`. `drugId` accepts the exact source ID returned by discovery. `atcId` accepts 1–7 alphanumeric characters and an optional `ATC:` prefix, case-insensitively. Reject malformed identifiers. Numeric activity scores may arrive as numbers or decimal strings. Compare decimal equivalence among source scores (`1` matches `1.0`), keep inequalities and ranges literal, and preserve the source spelling.
 
 ### Outputs and pagination
 
@@ -91,6 +91,8 @@ Verify CommonMark extraction of each JSON fence followed by `JSON.parse` recover
 | `includeRetired` | boolean, false | Exclude Retired unless true or `cpicLevel=Retired` |
 | `limit`, `offset` | shared page | Applied to pairs, not joined drugs |
 
+For a short `atcId`, scan `drugid,name,atcid` with `atcid=not.is.null` and the supplied drug and RxNorm filters. Match any entry starting with the code, including the class itself. Exclude the placeholder `NA` from prefix searches so `N` does not pick up drugs without a code. Full seven-character codes and `NA` use exact array containment. Echo `effectiveQuery.atcMatch` as `prefix` or `exact` when filtering by ATC.
+
 Filters combine with AND. Conflicting identifiers produce empty results, never fall back to name-only search. Batch-enrich a returned pair page with `/drug?drugid=in.(…)`, not N+1 calls. Identifier resolution is bounded to 500 drug rows, fetched in pages of 100; fail on overflow rather than dropping candidates. Pair output preserves all `pair_view` columns: `pairid`, `drugid`, `drugname`, `genesymbol`, `guidelinename`, `guidelineurl`, `cpiclevel`, `clinpgxlevel`, `pgxtesting`, `pmids`, `usedforrecommendation`, `provisional`; add nested `drug` with all `/drug` fields, including identifiers, version and flowchart URL.
 
 Zero-hit notice: `No gene–drug pairs matched. Call pgx_list_reference with topic genes or broaden pgx_search_pairs filters.` When retired exclusion applies, also state `Retired pairs are excluded; set includeRetired=true to include them.` `pgxtesting` is the ClinPGx label-annotation testing level, never FDA labelling supplied by this API.
@@ -99,7 +101,9 @@ Zero-hit notice: `No gene–drug pairs matched. Call pgx_list_reference with top
 
 Input is a flat `z.object()` with `by: z.enum(['id','gene','drug'])`: `id` requires positive integer `guidelineId`; `gene` requires `geneSymbol`; `drug` requires exact `drugName` or `drugId` (one selector). Advertise all fields and enforce the combinations in the handler as specified above. Numeric ID strings are accepted by framework repair; no inferred valid ID range.
 
-Output: `{ found, view, guidelines: [{ record, drugCount, pairCount }], page, guidance, …shared }`. Summary pages contain complete descriptors. Related views require `by=id`, retain the guideline descriptor and page the selected `drugs` or `pairs` collection. Link drugs by direct guideline ID and by an exact match between the drug’s pair guideline URL and the source guideline URL. Deduplicate by source ID before stable paging and counting. A past-end notice uses the selected collection’s total.
+Each `guidelines` descriptor contains `record`, `drugCount`, `pairCount` and the available `publications`. Summary pages contain complete descriptors. Related views require `by=id`, retain the guideline descriptor and page the selected `drugs` or `pairs` collection. Link drugs by direct guideline ID and by an exact match between the drug’s pair guideline URL and the source guideline URL. Deduplicate by source ID before stable paging and counting. A past-end notice uses the selected collection’s total.
+
+Embed publications in guideline discovery reads, ordered by descending year (nulls last) and ascending source ID. This keeps the bibliography on its guideline across all views. Preserve source nulls, omitted relationships and empty arrays distinctly. Keep each version pointer on its returned paper. Recommendation embeds and no-table diagnostics use plain guideline records.
 
 Missing ID, gene, or drug: `found:false`, empty guidelines, guidance `Call pgx_search_pairs to find a gene or drug and its guideline coverage.` This includes sparse/unassigned IDs; never throw for an ordinary unknown ID. Exact drug name matching several records returns paged candidates and guidance to retry with drugId, without selecting one; page/shown/truncated describe candidates on that path.
 
@@ -114,7 +118,7 @@ Try the trimmed string as given first. If absent and it has exactly one `/`, ret
 
 Output `{ found, geneSymbol, inputDiplotype, matchedDiplotype, records, guidance, …shared }`. Records preserve every `/diplotype` column, including `description`, both function/activity fields, `totalactivityscore`, `generesult`, `ehrpriority`, `consultationtext`, `diplotypekey`, `lookupkey`. Return multiple source rows if present, explicitly ambiguous; never pick one for recommendation matching. Function1/function2 are source slots, not claimed to align with caller allele order. `diplotypekey` already contains the gene: use it unchanged in the RPC map.
 
-Missing result guidance: `Call pgx_search_alleles for this gene and pgx_list_reference with topic phenotypes; supply a supported diplotype or allele-status result.` Multiple rows guidance: `Call pgx_list_reference with topic phenotypes for this gene; do not infer one gene result from an ambiguous diplotype.`
+On a miss, direct callers to `pgx_search_alleles` with `nameContains` for full source names and `pgx_list_reference` with topic `phenotypes` for supported results. Several matching rows remain ambiguous.
 
 ### pgx_get_recommendations
 
@@ -146,6 +150,8 @@ Bound scanning for post-filter completeness: 100 candidates/page, maximum 2000, 
 
 Output `{ status:'exploratory'|'matched'|'no_match'|'incomplete'|'unresolved', items, incompleteMatches, incompleteDrugs, incompletePage, geneResolutions, page, clinicalCaveat, …shared }`. Each item contains the complete recommendation record: `id`, `guidelineid`, `drugid`, `implications`, `drugrecommendation`, `classification`, `phenotypes`, `activityscore`, `allelestatus`, `lookupkey`, `population`, `comments`, `version`, `dosinginformation`, `alternatedrugavailable`, `otherprescribingguidance`, plus full embedded guideline and drug. Keep `No Recommendation` and `n/a` classifications, and every population separately. Do not synthesize dosing from flags.
 
+Both the lookup RPC and the full recommendation table can return `implications` as plain text or a gene map. Preserve the full record’s value without assigning unkeyed text to a gene.
+
 Zero-hit notices distinguish unresolved exact drugs, no tabulated recommendation rows, population mismatch, and past-end offsets from supported-result no matches. For an absent source table, resolve the drug’s direct and pair-linked guidelines and link its source name/URL without claiming clinical guidance exists. A failed diagnostic lookup leaves the usable primary empty result with an explicit unavailable-details notice; cancellation still fails the workflow. Population notices retain source strings/nulls and distinguish omitted fields. Live guideline/pair/allele/reference pages share the past-end rule: exact total >0 with offset >=total means retry an earlier offset, never broaden filters. Drug-only notice: `Exploratory source recommendations: no genotype or phenotype match has been established.`
 
 Selector errors identify the violated rule and failing map entry position. Unsupported-result errors identify the scalar field or one-based entry position/kind, never caller-controlled genetic keys or values, because framework error messages/data/stacks are logged. Source-derived availableGenes remains explicit for gene_required. No cause chain or query URL may reintroduce submitted genetics.
@@ -156,17 +162,21 @@ Selector errors identify the violated rule and failing map entry position. Unsup
 
 Alert records retain every source column: required `id`, `cdscontext`, ordered `alerttext:string[]`; optional/nullable `population`, `genes`, singular `phenotype`, `activityscore`, `allelestatus`, `lookupkey`, `drugid`, `version`. Preserve missing fields, empty maps, `No CDS`, `n/a`, and explicit source `No Result`. Browsing can expose No Result rows; omission never fabricates that result.
 
-Drug browsing pages alerts directly unless local gene/population/result filtering requires a bounded scan. Explicit results use the same source-kind validation, row-local conflicts and completeness checks as recommendations, with phenotype containment against singular `phenotype`. Genotype resolution feeds per-gene exact `lookupkey` containment scans directly; union, deduplicate and sort by alert ID under the same candidate cap and workflow budget. A matching row requires nonzero overlap, no conflicting supplied prerequisites and every source lookup key supplied. Incomplete diagnostics never include alert text. Missing lookup prerequisites on a filtered source row fail as source integrity errors.
+Drug browsing pages alerts directly unless local gene/population/result filtering requires a bounded scan. Explicit results use the same source-kind validation, row-local conflicts and completeness checks as recommendations, using the alert’s singular `phenotype` map. Genotype resolution feeds per-gene exact `lookupkey` containment scans directly; union, deduplicate and sort by alert ID under the same candidate cap and workflow budget. A matching row requires nonzero overlap, no conflicting supplied prerequisites and every source lookup key supplied. Incomplete diagnostics never include alert text. Missing lookup prerequisites on a filtered source row fail as source integrity errors.
+
+For an `ACTIVITY_SCORE` gene, an explicit phenotype on the alert takes precedence even when its score is absent from `gene_result`. If that gene has no phenotype entry, both `lookupkey` and `activityscore` must match the same source score for the validated phenotype. Results mode combines the direct phenotype and all associated score alternatives in one OR filter per gene, avoiding a request per score. Drug mode applies the same rule to the drug’s rows. Never synthesize a phenotype or select a representative score.
 
 Alert view adds optional `alerts` and `incompleteAlerts` with alert ID, drug ID, available drug name and missing prerequisites. Required recommendation `items` and `incompleteMatches` keep their schemas and are empty. `status`, `page`, `incompletePage`, `shown`, `truncated`, resolutions, caveat, provenance and notices describe the selected alerts. Both continuation families remain independent; past-end pages preserve totals. Source row-version pointers target returned `/alerts/<index>` records. No-table guidance names alerts and routes to guideline coverage without fetching a guideline. Default responses omit the alert collections.
 
 ### pgx_search_alleles
 
-Inputs: required `geneSymbol`; optional `name` (1–500 chars), `clinicalFunctionalStatus` (literal source value, max 100 chars), shared page. Match name literally first; only after a miss strip a case-insensitive matching gene prefix whose trimmed remainder begins `*`. Exact source names win even on past-end pages. Status uses escaped anchored case-insensitive literal matching. Echo the effective allele name; preserve source spellings. Query `/allele` with `select=*,allele_definition(*)`; definitions are source allele metadata, not a promise to return defining variants. No new variant interpretation surface.
+Require `geneSymbol` and allow one nonblank `name` or `nameContains` (up to 500 characters), optional `clinicalFunctionalStatus` (up to 100 characters) and shared paging. Match `name` literally first. Only after a miss, strip a matching case-insensitive gene prefix whose trimmed remainder begins `*`. Exact source names win even on past-end pages. `nameContains` uses escaped, case-insensitive `imatch` without anchors or alias expansion. Status uses anchored, case-insensitive literal matching. Echo the effective filters and preserve the source spellings.
+
+The default projection is `*,allele_definition(*)`. With `includeDefinitionVariants=true`, embed `allele_location_value(*,sequence_location(*))` in that definition on the same page request. Move those rows to `definitionVariants` without duplicating them or losing version provenance. Preserve nulls, missing relationships and empty arrays. The opt-in includes source metadata without interpreting variants or inferring a genome build.
 
 Return all allele columns, including `id`, `version`, `genesymbol`, `name`, `functionalstatus`, `clinicalfunctionalstatus`, `clinicalfunctionalsubstrate`, `activityvalue`, `definitionid`, `citations`, `strength`, `functioncomments`, `findings`, raw `frequency`, `inferredfrequency`; nested full `allele_definition`; and, when `includePopulationFrequencies` is enabled, `populationFrequencies` with every `/population_frequency_view` field. Batch fetch frequencies for page names plus gene, 100/page and 2000-row cap; merge by gene+exact name. Never treat missing frequency as zero, inferred frequency as observed, or ancestry frequency as individual risk. Frequency fractions remain fractions.
 
-Zero-hit notices recommend checking gene coverage and removing only filters actually supplied (`name`, `clinicalFunctionalStatus`, or both). With neither filter supplied, recommend gene coverage alone. Past-end notices recommend an earlier offset.
+For zero hits, recommend checking gene coverage and removing only the supplied filters (`name` or `nameContains`, `clinicalFunctionalStatus`, or both). Past-end notices recommend an earlier offset.
 
 ### pgx_list_reference
 
@@ -205,7 +215,7 @@ At most 3 concurrent HTTP requests per service instance, at most 100 HTTP attemp
 | Guideline by drug | resolve drug → guideline descriptor page → exact related counts; by-ID detail pages only the selected collection |
 | Genotype recommendations | resolve each supplied diplotype → union full RPC records and exact source-key scans → completeness → independent matched/incomplete pages |
 | Explicit results recommendations | validate source results → union phenotype/score/status candidate scans → row-local completeness → independent matched/incomplete pages |
-| Alleles | allele page with embedded definition → optional batched population-frequency rows |
+| Alleles | allele page with embedded definition and optional variant locations → optional batched population-frequency rows |
 
 ## Config and identity
 
@@ -246,4 +256,4 @@ Primary OpenAPI: [API root](https://api.cpicpgx.org/v1/). Live public probes on 
 - Guideline 100420 returned 200 `[]`; numeric gaps are ordinary missing results. Guideline records have version and notesonusage; recommendation_view alone omits recommendation version, flags and allele status, so enrich from the base table.
 - Source allele evidence includes spelling `Definitve`, `activityvalue:null`, and inferred frequency. Preserve these rather than correcting or reclassifying upstream evidence.
 
-No source quota, atomic snapshot, database-wide release/version, or guarantee of guideline-page freshness was established. The separate ClinPGx policy remains unreadable from its JavaScript shell; do not turn that uncertainty into a claim of unrestricted rights for every field. Defining variants, unrelated clinical sources, personal risk calculation and patient-specific dosing synthesis are outside this surface.
+No source quota, atomic snapshot, database-wide release/version, or guarantee of guideline-page freshness was established. The separate ClinPGx policy remains unreadable from its JavaScript shell; do not turn that uncertainty into a claim of unrestricted rights for every field. Calling alleles from variants, unrelated clinical sources, personal risk calculation and patient-specific dosing synthesis are outside this surface.
