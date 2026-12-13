@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-13
+
+Phenotype searches now find CPIC test alerts that record only an activity score and lookup key for a gene.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-20 · ⚠️ Breaking
 
 Row-based allele and guideline paging and larger gene panels
