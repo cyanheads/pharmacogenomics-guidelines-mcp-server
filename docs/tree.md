@@ -1,6 +1,6 @@
 # pharmacogenomics-guidelines-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 20:59:37
+Generated on: 2026-12-15 14:20:04
 
 ```text
 pharmacogenomics-guidelines-mcp-server/
@@ -160,6 +160,7 @@ pharmacogenomics-guidelines-mcp-server/
 │   │       │   └── search-alleles.tool.ts
 │   │       └── shared/
 │   │           ├── lossless-renderer.ts
+│   │           ├── page-limits.ts
 │   │           └── schemas.ts
 │   ├── services/
 │   │   └── cpic/
@@ -203,12 +204,14 @@ pharmacogenomics-guidelines-mcp-server/
 │       │   ├── results-mode.test.ts
 │       │   ├── safe-errors.test.ts
 │       │   └── test-alerts.test.ts
-│       └── tool-shared/
-│           ├── identifier-cost.test.ts
-│           ├── lossless-renderer.test.ts
-│           ├── notices.test.ts
-│           ├── pagination-contract.test.ts
-│           └── schemas.test.ts
+│       ├── tool-shared/
+│       │   ├── identifier-cost.test.ts
+│       │   ├── lossless-renderer.test.ts
+│       │   ├── notices.test.ts
+│       │   ├── page-limits.test.ts
+│       │   ├── pagination-contract.test.ts
+│       │   └── schemas.test.ts
+│       └── stall.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

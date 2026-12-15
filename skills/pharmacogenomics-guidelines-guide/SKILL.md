@@ -4,7 +4,7 @@ description: Turn a patient's pharmacogenomic results (star-allele diplotypes, H
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -44,13 +44,17 @@ Diplotype notation, for `pgx_lookup_diplotype` and genotype mode:
 | `HLA-B*57:01 Positive` | As written, or `*57:01 positive`; the gene prefix and the case of the status word are tolerated |
 | DPYD `*1/*2A` | `c.1905+1G>A (*2A)/Reference`. DPYD alleles are HGVS-style names with the legacy star in parentheses, and the normal allele is `Reference`; star-only notation does not resolve |
 
+A returned record has two slots, `function1`/`activityvalue1` and `function2`/`activityvalue2`. They follow CPIC's function combination, not the allele order in the diplotype or the lab report, and a slot's label can differ from the allele record's (`Unknown function` there, `Uncertain function` here). Never read slot 1 as the first allele. For one allele's own assignment, call `pgx_search_alleles` with its exact `name`.
+
+CPIC's DPYD and RYR1 diplotype rows represent a genotype by its two functionally most affected variants; a person can carry more than two.
+
 ## Gates
 
 - **Genotype mode is all or nothing.** One diplotype the table lacks turns the whole call `unresolved` with no items, even for the genes that resolved; `geneResolutions` names the failing gene. Do not drop that gene and rerun silently. Switch to results mode: the lab-reported phenotype or score for the unresolved gene, plus each resolved gene's `lookupkey` value. One `geneResults` map can mix kinds (a CYP2D6 `activityScore` beside a CYP2C19 `phenotype`). Never build a score from allele activity values yourself.
 
 - **HLA results are per allele, one allele per call.** `genotype` and `geneResults` hold one entry per gene, and a status for `*57:01` says nothing about `*15:02` or `*58:01`. Read `missingAlleles` on incomplete rows to identify which allele still needs a result. For example, a carbamazepine lookup can require HLA-B `*15:02` and HLA-A `*31:01`. Supply only statuses actually tested.
 
-- **"Which drugs does this result affect" needs `pgx_search_pairs` too.** The matching modes see only drugs with tabulated recommendation rows. Warfarin has level-A CYP2C9, VKORC1 and CYP4F2 pairs used for recommendation, yet no rows: a CYP2C9 genotype query never mentions it, in `items` or in `incompleteMatches`. List the gene's pairs with `usedForRecommendation: "Yes"`. For each drug missing from the results, a drug-mode browse returns a "no tabulated recommendation rows" notice with the guideline link to consult instead.
+- **"Which drugs does this result affect" needs `pgx_search_pairs` too.** The matching modes see only drugs with tabulated recommendation rows. Warfarin has level-A CYP2C9, VKORC1 and CYP4F2 pairs used for recommendation, yet no rows: a CYP2C9 genotype query never mentions it, in `items` or in `incompleteMatches`. List the gene's pairs with `usedForRecommendation: "Yes"`. For each drug missing from the results, a drug-mode browse returns a "no tabulated recommendation rows" notice with the guideline link to consult instead, and says so when CPIC marks the pairs behind that link Retired.
 
 - **Check incomplete drugs alongside matches.** `incompleteDrugs` summarizes the withheld rows for each drug across all pages. For CYP2C19 `*2/*17` alone, the tricyclics also need CYP2D6 and sertraline needs CYP2B6. Use the individual diagnostics to see which requirements belong to each source row.
 
@@ -62,12 +66,12 @@ Diplotype notation, for `pgx_lookup_diplotype` and genotype mode:
 
 ## Workflows
 
-**Diplotypes to recommendations.** Resolve each gene with `pgx_lookup_diplotype` to confirm the notation and read its result and `lookupkey`, then call `pgx_get_recommendations` in genotype mode with all of them. Add a drug selector when the question is about one drug. Without one the call spans every drug, and each item embeds the full guideline and drug records: a 50-row page for a nine-gene panel ran to hundreds of kilobytes. Keep the default limit and follow `page.nextOffset`, or narrow to the drugs in question.
+**Diplotypes to recommendations.** Resolve each gene with `pgx_lookup_diplotype` to confirm the notation and read its result and `lookupkey`, then call `pgx_get_recommendations` in genotype mode with all of them. Add a drug selector when the question is about one drug. Without one the call spans every drug, and each item embeds the full guideline and drug records: 50 rows for a nine-gene panel ran to hundreds of kilobytes, and one call can return up to 400. Keep the default limit and follow `page.nextOffset`, or narrow to the drugs in question.
 
 **A gene's full drug picture.** Run the patient's result through genotype or results mode across drugs, then list the gene's pairs with `pgx_search_pairs` (`usedForRecommendation: "Yes"`). Check both `items` and `incompleteDrugs` for each drug. A drug can have matched rows and other rows that still require a gene or allele result. A drug in neither has no tabulated row for this result: its guideline has no tabulated rows (consult the link), or its rows skip this result. A drug-mode browse of it shows which.
 
 **Finding a source allele name.** If a DPYD lab report says `*2A`, search that fragment with `pgx_search_alleles` using `nameContains`. Follow `page.nextOffset` and check the full names before passing one into a diplotype. Use exact `name` once you know the spelling. Narrow by `clinicalFunctionalStatus` such as `no function` or request population evidence with `includePopulationFrequencies: true`.
 
-**Checking panel coverage.** Request `includeDefinitionVariants: true` for the alleles of interest. Compare each `sequence_location.dbsnpid` with the panel. For a chromosome position, get the gene’s `chromosequenceid` from `pgx_list_reference` and confirm the reference sequence agrees with the panel before comparing coordinates. A missing rsID alone tells you nothing about coverage.
+**Checking panel coverage.** Request `includeDefinitionVariants: true` for the alleles of interest. Read `definitionNotes` and `definitionChanges` in the same response: they cover the whole gene and can qualify a variant, for example as a proxy for another. Compare each `sequence_location.dbsnpid` with the panel. For a chromosome position, get the gene’s `chromosequenceid` from `pgx_list_reference` and confirm the reference sequence agrees with the panel before comparing coordinates. A missing rsID alone tells you nothing about coverage.
 
-**Citing a guideline for a drug class.** Search `pgx_search_pairs` by ATC prefix, for example `N06AB`. Use the returned drug IDs with `pgx_get_guideline`. Check each guideline’s `publications` for the original and any updates. The PMIDs on a pair describe that pair’s evidence and can differ from the guideline bibliography.
+**Citing a guideline for a drug class.** Search `pgx_search_pairs` by ATC prefix, for example `N06AB`. Use the returned drug IDs with `pgx_get_guideline`. Check each guideline’s `publications` for the original and any updates, and its `retiredPairCount`, which counts the pairs CPIC marks Retired. The PMIDs on a pair describe that pair’s evidence and can differ from the guideline bibliography.

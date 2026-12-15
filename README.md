@@ -52,7 +52,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
 
 - Combine `geneSymbol`, `drugName` (literal substring), `drugId`, `rxnormId`, `atcId`, `cpicLevel`, `provisional`, `pgxTesting` and `usedForRecommendation` with AND. RxNorm/ATC prefixes and ATC letters accept any casing. Outer whitespace is ignored and blanks are unset.
 - Short `atcId` values match the class itself and codes starting with that prefix. For example, `N06AB` includes sertraline (`N06AB06`). Seven-character codes and the source placeholder `NA` match exactly. Searching `N` excludes `NA`. Check `effectiveQuery.atcMatch` for the applied rule.
-- `limit` defaults to 25; positive safe integers above 100 clamp to 100 with a notice. Continue from `page.nextOffset`.
+- `limit` defaults to 25, up to 1,000 per call. Continue from `page.nextOffset`.
 - Returns complete pair records, each with its drug record and guideline link. `Retired` pairs appear only with `includeRetired: true` or `cpicLevel: "Retired"`.
 
 ---
@@ -63,9 +63,9 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
   - `by: "id"` with `guidelineId`
   - `by: "gene"` with `geneSymbol`
   - `by: "drug"` with exactly one of `drugName` (exact, case-insensitive) or `drugId`
-- Default `view: "summary"` pages complete guideline records with exact `drugCount` and `pairCount`. `view: "drugs"` or `"pairs"` requires `by: "id"`, retains the guideline descriptor, and pages the selected top-level collection; the other collection is omitted.
+- Default `view: "summary"` pages complete guideline records with exact `drugCount` and `pairCount`, plus `retiredPairCount` when CPIC marks any linked pair Retired. `view: "drugs"` or `"pairs"` requires `by: "id"`, retains the guideline descriptor, and pages the selected top-level collection; the other collection is omitted.
 - Each descriptor includes the guideline’s `publications` when available, newest year first. Use their PMID, PMCID, DOI and journal fields for citations. Missing or null publication data means the bibliography is unknown.
-- `limit` defaults to 25; positive safe integers above 100 clamp to 100 with a notice. Follow `page.nextOffset`. Drug coverage includes direct guideline IDs and links from CPIC gene–drug pairs.
+- `limit` defaults to 25, up to 100 per call. Follow `page.nextOffset`. Drug coverage includes direct guideline IDs and links from CPIC gene–drug pairs.
 - No coverage returns `found: false`. An ambiguous drug name returns paged `candidates`; `page`, `shown` and `truncated` then describe those candidates. Retry with a `drugId` from that list.
 
 ---
@@ -78,6 +78,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
   - non-star notation (`c.1905+1G>A (*2A)/Reference`)
 - Returns `found`, `matchedDiplotype`, `guidance`, and every matching source record with its gene result, activity score, EHR priority and lookup key.
 - Several matching records are left ambiguous, never resolved to one. No result is calculated.
+- `function1`/`activityvalue1` and `function2`/`activityvalue2` follow CPIC's function combination, not the allele order in `diplotype` or your request. For one allele's assignment, call `pgx_search_alleles` with its exact `name`.
 
 ---
 
@@ -86,25 +87,25 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
 - Omit `view` or use `view: "recommendations"` for prescribing recommendations. `view: "test_alerts"` selects CPIC's example CDS language with the same drug, genotype, result, population and paging selectors; it does not fetch recommendations or join guidelines.
 - `mode: "drug"` takes exactly one of `drugName` (exact, case-insensitive) or `drugId`.
   - On its own, or with `geneSymbol` or `population`, it browses (`exploratory`).
-  - To match, add `phenotype` or `activityScore`. These need `geneSymbol` when the drug's recommendations involve several genes.
+  - To match, add `phenotype` or `activityScore`. These need `geneSymbol` when the drug's recommendations involve several genes. A drug with no rows in the requested view returns its no-table notice without one.
   - Alternatively, add a `geneResults` map: 1–25 genes, each `{ kind: "phenotype" | "activityScore" | "alleleStatus", value }`.
 - `mode: "genotype"` takes `genotype`: 1–25 gene → diplotype entries, each of which must resolve uniquely. An optional drug selector narrows the results.
 - `mode: "results"` discovers across drugs from `geneResults`, or `geneSymbol` with one `phenotype`/`activityScore`. An optional drug selector narrows the results. Unrelated panel genes do not exclude a recommendation; conflicting results for its prerequisites do.
 - Source gene `lookupmethod` determines accepted result kinds: `PHENOTYPE` permits `phenotype`; `ACTIVITY_SCORE` permits `phenotype` or `activityScore`; `ALLELE_STATUS` permits `alleleStatus`. Values are validated against source result/score fields. Phenotypes never become calculated scores. Inspect `pgx_list_reference` topics `genes` and `phenotypes` before matching.
 - For score genes in `test_alerts`, an explicit alert phenotype takes precedence. If the gene’s phenotype is absent, the alert’s activity score and lookup key must agree on a score CPIC lists for the supplied phenotype. All matching scores remain distinct.
-- All modes accept an exact `population`, `limit` (default 10) and `offset`. Positive safe-integer limits above 50 clamp to 50 with a notice. `incompleteLimit` (default 25) independently clamps above 100; `incompleteOffset` pages missing-gene diagnostics through `incompletePage.nextOffset`.
+- All modes accept an exact `population`, `limit` (default 10, up to 400) and `offset`. `incompleteLimit` (default 25, up to 2,000) is independent; `incompleteOffset` pages missing-gene diagnostics through `incompletePage.nextOffset`.
 - `status` is `exploratory`, `matched`, `no_match`, `incomplete` or `unresolved`. Drug and results matching require at least one overlapping supplied gene, reject conflicts on overlapping prerequisites, and ignore unrelated validated panel genes. A row matches only when every gene in its lookup key has an explicit result. Inspect `incompleteDrugs` for the full per-drug summary across pages. Row diagnostics name the drug when available and list omitted genes and any untested named alleles in `missingAlleles`.
-- Empty-result notices distinguish unresolved drugs, absent recommendation tables, population mismatches and past-end pages. Where source coverage exists, a no-table notice links the guideline for consultation.
-- Alert view returns complete source records in `alerts`, including ordered `alerttext`, singular `phenotype`, lookup keys, allele statuses, scores, populations and versions. `No CDS`, `n/a`, sparse fields and explicit source `No Result` rows remain intact. Omitted genetics never become `No Result`. Missing prerequisites appear in `incompleteAlerts`, with a source alert ID, drug details and missing prerequisites, without alert text. `items` and `incompleteMatches` remain empty; `page` and `incompletePage` describe alerts and diagnostics. Default responses omit both alert fields.
+- Empty-result notices distinguish unresolved drugs, absent recommendation tables, population mismatches and past-end pages. Where source coverage exists, a no-table notice links the guideline for consultation and counts the drug's linked pairs CPIC marks Retired. When the check for an empty table fails, a genotype or results call stays `no_match` and its notice says so.
+- Alert view returns complete source records in `alerts`, including ordered `alerttext`, singular `phenotype`, lookup keys, allele statuses, scores, populations and versions, plus `drugName` from the drug record of its `drugid`. If the name lookup fails, the alerts return without names and a notice says so. `No CDS`, `n/a`, sparse fields and explicit source `No Result` rows remain intact. Omitted genetics never become `No Result`. Missing prerequisites appear in `incompleteAlerts`, with a source alert ID, drug details and missing prerequisites, without alert text. `items` and `incompleteMatches` remain empty; `page` and `incompletePage` describe alerts and diagnostics. Default responses omit both alert fields.
 
 ---
 
 ### `pgx_search_alleles` <sub>tool</sub>
 
 - Requires `geneSymbol`. Use `name` for an exact match or `nameContains` for a case-insensitive literal fragment. For DPYD, `*2A` finds `c.1905+1G>A (*2A)`. Only `name` retries a matching gene-prefixed star allele without the prefix after a miss. Combine either with `clinicalFunctionalStatus` for a case-insensitive exact status. Check `effectiveQuery` for the applied filters.
-- `limit` defaults to 25; positive safe integers above 100 clamp to 100 with a notice. Nonpositive, fractional and unsafe limits fail before fetching. `offset` is a nonnegative safe integer.
+- `limit` defaults to 25, up to 400 per call. Nonpositive, fractional and unsafe limits fail before fetching. `offset` is a nonnegative safe integer.
 - Set `includePopulationFrequencies: true` to join complete population-frequency evidence for the requested page. Follow `page.nextOffset` for the next page.
-- Set `includeDefinitionVariants: true` independently to retrieve `definitionVariants` with source allele codes and sequence locations. Look up `chromosequenceid` in `pgx_list_reference` under `genes` for the chromosome accession. The tool reports CPIC definitions and does not call alleles from variants.
+- Set `includeDefinitionVariants: true` independently to retrieve `definitionVariants` with source allele codes and sequence locations. Look up `chromosequenceid` in `pgx_list_reference` under `genes` for the chromosome accession. The same flag adds `definitionNotes` and `definitionChanges`: CPIC's complete allele-definition notes and change history for the whole gene, which can qualify a variant (for example as a proxy for another) and need not apply to any allele on the page. Both return on every page that has alleles, `[]` when CPIC has none. If one can't be retrieved, the page returns without it and a notice says so. The tool reports CPIC definitions and does not call alleles from variants.
 - Returns allele function and evidence with definition metadata and the source `frequency` map. Frequencies stay as source fractions, missing values stay missing, and inferred frequencies are flagged as inferred.
 
 ---
@@ -115,7 +116,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
   - `genes` — optional `geneSymbol` filter
   - `phenotypes` — requires `geneSymbol`
   - `cpic_levels`, `pgx_testing`, `classifications`, `input_formats`
-- The two live topics (`genes`, `phenotypes`) page with `limit` (default 25) and `offset`; positive safe-integer limits above 100 clamp to 100 with a notice. They return full gene and gene-result records, including distinct activity scores, frequencies and consultation text.
+- The two live topics (`genes`, `phenotypes`) page with `limit` (default 25, up to 1,000) and `offset`. They return full gene and gene-result records, including distinct activity scores, frequencies and consultation text.
 - Static topics return their whole vocabulary without calling the CPIC API. They reject `geneSymbol` and carry a `verificationDate`.
 
 ## Features
@@ -129,12 +130,13 @@ CPIC-specific:
 - Matching uses only results you supply. An omitted gene is never assumed normal, negative or `Indeterminate`. Phenotypes, decimal activity scores and HLA allele statuses are each checked against CPIC's own values.
 - Bounded workflows:
   - 45-second deadline, at most 100 HTTP attempts, three concurrent requests, two retries per request
-  - Related scans stop at 2,000 rows (drug resolution 500). Guideline counts use bounded scans to combine direct and pair-linked records before paging. Exceeding a scan cap fails with `query_too_broad`.
+  - Reads that only supplement an answer, such as definition notes or alert drug names, end after 10 seconds and leave a slot free for other calls
+  - Related scans stop at 2,000 rows (drug resolution 500). The 2,000-row bound applies to each list of 100 allele names in the frequency join. Guideline counts use bounded scans to combine direct and pair-linked records before paging. Exceeding a scan cap fails with `query_too_broad`.
 
 Agent-friendly output:
 
 - **Provenance:** exact deduplicated request URLs, access timestamp, returned row versions, and license and policy links. Each version uses an RFC 6901 JSON Pointer into the result and a `requestIndex` into `requestUrls`. API `v1` names the interface, not a database release.
-- **Explicit outcomes:** recommendation `status`, per-gene `geneResolutions`, `incompleteMatches`, and typed error reasons with recovery text.
+- **Explicit outcomes:** recommendation `status`, per-gene `geneResolutions`, `incompleteMatches`, and typed error reasons with recovery text. Text that CPIC would receive is refused before any request if it contains U+0000, since CPIC would match only the part before that character.
 - **Lossless text output:** `content[]` carries the complete result as JSON with one clickable link per distinct destination in each rendered block, matching `structuredContent`. `effectiveQuery`, `notices` and `page` (`total`, `nextOffset`) explain every result.
 
 ### Source attribution and clinical limitations
@@ -180,6 +182,7 @@ No API key is needed. For Docker or a source build, see [Running the server](#ru
 
 | Variable | Description | Default |
 |:---|:---|:---|
+| `PGX_CLAMP_LIMITS` | Reduce a page limit above its cap to the cap, with a notice. Set `false` to advertise the cap as the input's `maximum` and reject a larger value instead. A client holding a cached output schema with a 100-row maximum rejects pages above 100 rows until it lists tools again. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_HOST` | HTTP bind address. | `127.0.0.1` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
@@ -244,7 +247,7 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 | Directory | Purpose |
 |:---|:---|
 | `src/mcp-server/tools/definitions` | The six tool definitions and the `allToolDefinitions` registry. |
-| `src/mcp-server/tools/shared` | Paging schemas and lossless Markdown rendering. |
+| `src/mcp-server/tools/shared` | Paging schemas, page limits and lossless Markdown rendering. |
 | `src/services/cpic` | Fixed-host CPIC requests, source record schemas, discovery, evidence and recommendation matching. |
 | `skills` | The published agent skill, served over MCP via `createApp({ skills })`. |
 | `tests/unit` | Service, tool contract, boundary and formatter tests. |

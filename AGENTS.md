@@ -44,7 +44,7 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## Source contracts
 
-Exactly six tools are registered in `src/index.ts`; the server publishes a guide as a skill resource and stores no patient records. `PGX_LARGE_GENE_PANELS=false` restores the 10-gene cap. See [README.md](./README.md) for the tool surface and [docs/design.md](./docs/design.md) for source semantics.
+Exactly six tools are registered in `src/index.ts`; the server publishes a guide as a skill resource and stores no patient records. `PGX_LARGE_GENE_PANELS=false` restores the 10-gene cap. `PGX_CLAMP_LIMITS=false` makes each page-size input state its cap as `maximum` and reject a larger value, instead of reducing it to the cap with a notice. See [README.md](./README.md) for the tool surface and [docs/design.md](./docs/design.md) for source semantics.
 
 - A pair evaluation, a ClinPGx testing label and a prescribing recommendation are separate evidence.
 - Drug-only browsing stays exploratory. Genetic matches require every source lookup prerequisite; omitted genes are never normal, negative or Indeterminate by default.
@@ -69,7 +69,7 @@ ctx.enrich({
   notices,
   truncated: result.page.nextOffset !== null,
   shown: result.items.length,
-  cap: input.limit,
+  cap: effectiveQuery.limit,
 });
 return result;
 ```
@@ -153,7 +153,7 @@ src/
     index.ts                       # Service public API
   mcp-server/tools/
     definitions/                   # Six tool definitions and their registry
-    shared/                        # Paging schemas and lossless formatter
+    shared/                        # Paging schemas, page limits and lossless formatter
 tests/unit/                        # Service, tool contract and boundary tests
 ```
 
