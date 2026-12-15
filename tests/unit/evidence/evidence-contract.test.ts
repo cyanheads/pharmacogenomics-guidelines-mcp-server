@@ -2,13 +2,16 @@
  * @fileoverview Real evidence tool contracts across structured and CommonMark surfaces.
  * @module tests/unit/evidence/evidence-contract.test
  */
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { Parser } from 'commonmark';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
 import { lookupDiplotypeTool } from '@/mcp-server/tools/definitions/lookup-diplotype.tool.js';
 import { searchAllelesTool } from '@/mcp-server/tools/definitions/search-alleles.tool.js';
 import { initCpicService } from '@/services/cpic/cpic-service.js';
+import { stall } from '../stall.js';
 
 type ContractResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -51,6 +54,68 @@ function source(rows: unknown[], total = rows.length, offset = 0) {
         : `*/${total}`,
     },
   });
+}
+
+type Answer = (url: URL, init: RequestInit) => Promise<Response>;
+/** Answer the endpoints an allele page may read, recording when each request starts. */
+function alleleSource(answers: {
+  allele: Answer;
+  change_log?: Answer;
+  file_note?: Answer;
+  population_frequency_view?: Answer;
+}) {
+  const requests: { at: number; endpoint: string; url: URL }[] = [];
+  const running = new Set<object>();
+  const empty: Answer = async () => source([]);
+  const routes = new Map<string, Answer>([
+    ['file_note', empty],
+    ['change_log', empty],
+    ...Object.entries(answers),
+  ]);
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    const endpoint = url.pathname.slice('/v1/'.length);
+    const request = { at: Date.now(), endpoint, url };
+    requests.push(request);
+    const answer = routes.get(endpoint);
+    if (!answer) throw new Error(`Unexpected source endpoint ${endpoint}`);
+    init.signal?.throwIfAborted();
+    running.add(request);
+    try {
+      return await answer(url, init);
+    } finally {
+      running.delete(request);
+    }
+  });
+  return { requests, running };
+}
+/** Serve the rows that satisfy every equality filter, one requested page at a time. */
+function rowsOf(rows: Record<string, unknown>[]): Answer {
+  return async (url) => {
+    const selected = rows.filter((row) =>
+      [...url.searchParams].every(
+        ([key, value]) => !value.startsWith('eq.') || String(row[key]) === value.slice(3),
+      ),
+    );
+    const offset = Number(url.searchParams.get('offset'));
+    const page = selected.slice(offset, offset + Number(url.searchParams.get('limit')));
+    return source(page, selected.length, offset);
+  };
+}
+/** Answer after a wait, unless the request is aborted first. */
+function delayed(ms: number, answer: Answer): Answer {
+  return (url, init) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(answer(url, init)), ms);
+      init.signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          reject(init.signal?.reason);
+        },
+        { once: true },
+      );
+    });
 }
 
 beforeEach(() => initCpicService());
@@ -196,6 +261,30 @@ describe('pgx_lookup_diplotype contract', () => {
         : 'Call pgx_list_reference with topic phenotypes for this gene; do not infer one gene result from an ambiguous diplotype.',
     );
     expect(output.notices).toEqual([output.guidance]);
+  });
+});
+
+describe('diplotype slot descriptions', () => {
+  it.each([
+    ['function1', 'Source function in slot 1'],
+    ['function2', 'Source function in slot 2'],
+    ['activityvalue1', 'for the same allele as function1'],
+    ['activityvalue2', 'for the same allele as function2'],
+  ])('tells %s readers of both tools that slots are not in allele order', (field, subject) => {
+    const lookup = z.toJSONSchema(lookupDiplotypeTool.output) as any;
+    const matching = z.toJSONSchema(getRecommendationsTool.output) as any;
+    const slot = lookup.properties.records.items.properties[field];
+    expect(slot).toEqual(
+      matching.properties.geneResolutions.items.properties.records.items.properties[field],
+    );
+    expect(slot.type).toEqual(['string', 'null']);
+    for (const claim of [
+      subject,
+      'can differ from the allele order in diplotype or in the request',
+      'call pgx_search_alleles with its exact name',
+    ])
+      expect(slot.description).toContain(claim);
+    expect(slot.description).not.toMatch(/first allele|second allele|allele slot/);
   });
 });
 
@@ -472,18 +561,17 @@ describe('pgx_search_alleles contract', () => {
       },
     ];
     const relationships = [null, [], variants];
-    const fetch = vi.fn(async (input: string) => {
-      expect(new URL(input).searchParams.get('select')).toBe(variantSelect);
-      return source([
-        ...parents,
-        ...relationships.map((allele_location_value, index) => ({
-          ...base,
-          id: index + 4,
-          allele_definition: { ...definition, allele_location_value },
-        })),
-      ]);
+    const { requests } = alleleSource({
+      allele: async () =>
+        source([
+          ...parents,
+          ...relationships.map((allele_location_value, index) => ({
+            ...base,
+            id: index + 4,
+            allele_definition: { ...definition, allele_location_value },
+          })),
+        ]),
     });
-    vi.stubGlobal('fetch', fetch);
     const output = assertTwin(
       await runToolContract(searchAllelesTool, {
         geneSymbol: 'CYP2C19',
@@ -499,25 +587,24 @@ describe('pgx_search_alleles contract', () => {
         definitionVariants,
       })),
     ]);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(requests.map(({ endpoint }) => endpoint)).toEqual(['allele', 'file_note', 'change_log']);
+    expect(requests[0]?.url.searchParams.get('select')).toBe(variantSelect);
   });
   it('keeps the variant projection on retries but probes exact existence without it', async () => {
-    const requests: URL[] = [];
-    vi.stubGlobal('fetch', async (input: string) => {
-      const url = new URL(input);
-      requests.push(url);
-      return url.searchParams.get('name') === 'eq.*2'
-        ? source(
-            [
-              {
-                ...allele,
-                allele_definition: { ...allele.allele_definition, allele_location_value: [] },
-              },
-            ],
-            2,
-            1,
-          )
-        : Response.json([]);
+    const { requests } = alleleSource({
+      allele: async (url) =>
+        url.searchParams.get('name') === 'eq.*2'
+          ? source(
+              [
+                {
+                  ...allele,
+                  allele_definition: { ...allele.allele_definition, allele_location_value: [] },
+                },
+              ],
+              2,
+              1,
+            )
+          : Response.json([]),
     });
     const output = assertTwin(
       await runToolContract(searchAllelesTool, {
@@ -529,13 +616,16 @@ describe('pgx_search_alleles contract', () => {
       }),
     );
     expect(
-      requests.map(({ searchParams }) =>
-        ['name', 'select', 'offset'].map((key) => searchParams.get(key)),
-      ),
+      requests.map(({ endpoint, url }) => [
+        endpoint,
+        ...['name', 'select', 'offset'].map((key) => url.searchParams.get(key)),
+      ]),
     ).toEqual([
-      ['eq.CYP2C19*2', variantSelect, '1'],
-      ['eq.CYP2C19*2', '*,allele_definition(*)', '0'],
-      ['eq.*2', variantSelect, '1'],
+      ['allele', 'eq.CYP2C19*2', variantSelect, '1'],
+      ['allele', 'eq.CYP2C19*2', '*,allele_definition(*)', '0'],
+      ['allele', 'eq.*2', variantSelect, '1'],
+      ['file_note', null, '*', '0'],
+      ['change_log', null, '*', '0'],
     ]);
     expect(output.effectiveQuery).toMatchObject({ name: '*2', includeDefinitionVariants: true });
     expect(output.effectiveQuery).not.toHaveProperty('nameContains');
@@ -634,7 +724,7 @@ describe('pgx_search_alleles contract', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
   it('respects the public cap with a valid continuation', async () => {
-    const rows = Array.from({ length: 101 }, (_, index) => ({
+    const rows = Array.from({ length: 401 }, (_, index) => ({
       ...allele,
       id: index + 1,
       name: `*${index + 1}`,
@@ -642,22 +732,112 @@ describe('pgx_search_alleles contract', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: string) =>
-        new URL(input).pathname.endsWith('/allele') ? source(rows, 101) : source([]),
+        new URL(input).pathname.endsWith('/allele') ? source(rows, 401) : source([]),
       ),
     );
     const output = assertTwin(
-      await runToolContract(searchAllelesTool, { geneSymbol: 'CYP2C19', limit: 100 }),
+      await runToolContract(searchAllelesTool, { geneSymbol: 'CYP2C19', limit: 400 }),
     );
     expect(output).toMatchObject({
-      cap: 100,
-      shown: 100,
+      cap: 400,
+      shown: 400,
       truncated: true,
-      page: { returned: 100, nextOffset: 100 },
+      page: { returned: 400, nextOffset: 400 },
+      notices: [],
     });
     expect(output.items).toHaveLength(output.shown as number);
-    expect(searchAllelesTool.input.safeParse({ geneSymbol: 'CYP2C19', offset: 100 }).success).toBe(
+    expect(searchAllelesTool.input.safeParse({ geneSymbol: 'CYP2C19', offset: 400 }).success).toBe(
       true,
     );
+  });
+
+  /** Alleles `*0`…, each with `perAllele` frequency rows unless `without` selects its index. */
+  function frequencyTables(
+    count: number,
+    { perAllele, without }: { perAllele: number; without: (index: number) => boolean },
+  ) {
+    const alleles = Array.from({ length: count }, (_, id) => ({
+      id,
+      definitionid: id,
+      genesymbol: 'G',
+      name: `*${id}`,
+    }));
+    const frequencies = alleles.flatMap(({ id, name }) =>
+      without(id)
+        ? []
+        : Array.from({ length: perAllele }, (_, group) => ({
+            genesymbol: 'G',
+            name,
+            population_group: `P${group}`,
+            freq_avg: group / 10,
+          })),
+    );
+    const names = (url: URL) =>
+      JSON.parse(`[${url.searchParams.get('name')?.slice(4, -1)}]`) as string[];
+    const answers = {
+      allele: rowsOf(alleles),
+      population_frequency_view: (async (url, init) => {
+        const listed = new Set(names(url));
+        return rowsOf(frequencies.filter(({ name }) => listed.has(name)))(url, init);
+      }) satisfies Answer,
+    };
+    const items = alleles.map((row) => ({
+      ...row,
+      populationFrequencies: frequencies.filter(({ name }) => name === row.name),
+    }));
+    return { answers, frequencies, items, names };
+  }
+  it.each([
+    { count: 100, lists: [100] },
+    { count: 101, lists: [100, 1] },
+    { count: 230, lists: [100, 100, 30] },
+  ])(
+    'joins frequencies to $count alleles in lists of at most 100 names',
+    async ({ count, lists }) => {
+      // The second list matches nothing, between a list of several pages and a short one.
+      const tables = frequencyTables(count, {
+        perAllele: 3,
+        without: (index) => index >= 100 && index < 200,
+      });
+      const { requests } = alleleSource(tables.answers);
+      const output = assertTwin(
+        await runToolContract(searchAllelesTool, {
+          geneSymbol: 'G',
+          limit: count,
+          includePopulationFrequencies: true,
+        }),
+      );
+      expect(output.items).toEqual(tables.items);
+      expect(output).toMatchObject({ shown: count, truncated: false, notices: [] });
+      const first = requests.filter(
+        ({ endpoint, url }) =>
+          endpoint === 'population_frequency_view' && url.searchParams.get('offset') === '0',
+      );
+      expect(first.map(({ url }) => tables.names(url).length)).toEqual(lists);
+      expect(new Set(first.map(({ url }) => url.searchParams.get('genesymbol')))).toEqual(
+        new Set(['eq.G']),
+      );
+    },
+  );
+  it('bounds each list of frequencies on its own, so a gene can exceed 2,000 rows', async () => {
+    // CPIC's largest gene: 347 alleles with 594, 600, 600 and 246 rows in the four lists.
+    const tables = frequencyTables(347, {
+      perAllele: 6,
+      without: (index) => index === 0 || index > 340,
+    });
+    expect(tables.frequencies).toHaveLength(2040);
+    const { requests } = alleleSource(tables.answers);
+    const output = assertTwin(
+      await runToolContract(searchAllelesTool, {
+        geneSymbol: 'G',
+        limit: 347,
+        includeDefinitionVariants: true,
+        includePopulationFrequencies: true,
+      }),
+    );
+    expect(output.items).toEqual(tables.items);
+    expect(output).toMatchObject({ definitionNotes: [], definitionChanges: [], notices: [] });
+    expect(requests).toHaveLength(24);
   });
   it('fails rather than dropping frequency evidence beyond 2000 rows', async () => {
     vi.stubGlobal(
@@ -686,6 +866,335 @@ describe('pgx_search_alleles contract', () => {
       error: { data: { reason: 'query_too_broad', cap: 2000 } },
     });
     expect(JSON.stringify(result.content)).not.toContain('"items"');
+  });
+});
+
+describe('gene-wide definition evidence', () => {
+  const type = 'ALLELE_DEFINITION';
+  const note = (ordinal: number, rest: object = {}) => ({
+    type,
+    entityid: 'DPYD',
+    note: `  **note ${ordinal}**\r\nRead https://example.org/n_(${ordinal}).  `,
+    ordinal,
+    version: ordinal + 1,
+    ...rest,
+  });
+  const change = (index: number, rest: object = {}) => ({
+    date: '2024-01-11',
+    type,
+    entityid: 'DPYD',
+    note: `change ${index}`,
+    version: 3,
+    deployedrelease: 'v1.37.0',
+    ...rest,
+  });
+  const notes = [note(0), note(1, { version: null, future: { raw: [null, ''] } })];
+  const changes = [
+    ...Array.from({ length: 100 }, (_, index) => change(index)),
+    change(100, { deployedrelease: null }),
+    { date: '2019-01-18', type, entityid: 'DPYD', note: 'first', version: 4 },
+  ];
+  const decoys = [
+    { ...note(0), entityid: 'RYR1' },
+    { ...note(0), type: 'FREQUENCY' },
+    { ...change(0), entityid: 'RYR1' },
+    { ...change(0), type: 'FREQUENCY' },
+  ];
+  const row = { id: 1, genesymbol: 'DPYD', name: 'Reference', definitionid: 2, version: 9 };
+  const frequency = { genesymbol: 'DPYD', name: 'Reference', population_group: 'A', freq_avg: 0.5 };
+  const complete = {
+    allele: rowsOf([row]),
+    file_note: rowsOf([...notes, ...decoys]),
+    change_log: rowsOf([...changes, ...decoys]),
+    population_frequency_view: async () => source([frequency]),
+  };
+  const query = { geneSymbol: ' dpyd ', includeDefinitionVariants: true };
+  const unavailable = {
+    file_note: 'CPIC definition notes could not be retrieved during this call.',
+    change_log: 'CPIC definition changes could not be retrieved during this call.',
+  };
+  const field = { file_note: 'definitionNotes', change_log: 'definitionChanges' } as const;
+
+  it('returns every note and change of the exact gene with its own request and row version', async () => {
+    const { requests } = alleleSource(complete);
+    const output = assertTwin(await runToolContract(searchAllelesTool, query));
+    expect(output.items).toEqual([row]);
+    expect(output.definitionNotes).toEqual(notes);
+    expect(output.definitionChanges).toEqual(changes);
+    expect(output.notices).toEqual([]);
+    expect(
+      requests
+        .slice(1)
+        .map(({ endpoint, url: { searchParams } }) => [
+          endpoint,
+          ...['entityid', 'type', 'order', 'offset'].map((key) => searchParams.get(key)),
+        ]),
+    ).toEqual([
+      ['file_note', 'eq.DPYD', 'eq.ALLELE_DEFINITION', 'ordinal.asc', '0'],
+      ['change_log', 'eq.DPYD', 'eq.ALLELE_DEFINITION', 'date.desc,note.asc', '0'],
+      ['change_log', 'eq.DPYD', 'eq.ALLELE_DEFINITION', 'date.desc,note.asc', '100'],
+    ]);
+    const provenance = output.provenance as { requestUrls: string[]; rowVersions: object[] };
+    expect(provenance.requestUrls).toEqual(requests.map(({ url }) => url.href));
+    expect(provenance.rowVersions).toHaveLength(1 + 1 + 102);
+    expect(provenance.rowVersions).toEqual(
+      expect.arrayContaining([
+        { path: '/items/0', requestIndex: 0, version: 9 },
+        { path: '/definitionNotes/0', requestIndex: 1, version: 1 },
+        { path: '/definitionChanges/99', requestIndex: 2, version: 3 },
+        { path: '/definitionChanges/101', requestIndex: 3, version: 4 },
+      ]),
+    );
+  });
+  it('returns empty arrays without a notice for a gene CPIC has not annotated', async () => {
+    alleleSource({ ...complete, file_note: rowsOf(decoys), change_log: rowsOf(decoys) });
+    const output = assertTwin(await runToolContract(searchAllelesTool, query));
+    expect(output).toMatchObject({ definitionNotes: [], definitionChanges: [], notices: [] });
+  });
+  it.each([
+    ['the flag is off', { includeDefinitionVariants: false }, 1],
+    ['nothing matches', { name: 'absent' }, 0],
+    ['the offset is past the end', { offset: 1 }, 0],
+  ])('reads neither list when %s', async (_case, input, returned) => {
+    const { requests } = alleleSource({
+      ...complete,
+      allele: async (url, init) =>
+        url.searchParams.get('offset') === '1'
+          ? Response.json(
+              { code: 'PGRST103' },
+              { status: 416, headers: { 'content-range': '*/1' } },
+            )
+          : complete.allele(url, init),
+    });
+    const output = assertTwin(await runToolContract(searchAllelesTool, { ...query, ...input }));
+    expect(output.shown).toBe(returned);
+    expect(output).not.toHaveProperty('definitionNotes');
+    expect(output).not.toHaveProperty('definitionChanges');
+    expect(JSON.stringify(output.notices)).not.toContain('CPIC definition');
+    expect(requests.map(({ endpoint }) => endpoint)).toEqual(['allele']);
+  });
+  it('starts both reads and the frequency join together', async () => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    const { requests } = alleleSource({
+      allele: delayed(100, complete.allele),
+      file_note: delayed(100, complete.file_note),
+      change_log: delayed(100, rowsOf([changes[0]!])),
+      population_frequency_view: delayed(100, complete.population_frequency_view),
+    });
+    const pending = runToolContract(searchAllelesTool, {
+      ...query,
+      includePopulationFrequencies: true,
+    }).then((result) => ({ result, elapsed: Date.now() - started }));
+    await vi.runAllTimersAsync();
+    const { result, elapsed } = await pending;
+    expect(assertTwin(result)).toMatchObject({
+      items: [{ ...row, populationFrequencies: [frequency] }],
+      definitionNotes: notes,
+      definitionChanges: [changes[0]],
+    });
+    expect(requests.map(({ endpoint, at }) => [endpoint, at - started])).toEqual([
+      ['allele', 0],
+      ['population_frequency_view', 100],
+      ['file_note', 100],
+      ['change_log', 100],
+    ]);
+    expect(elapsed).toBe(200);
+  });
+  it.each([
+    ['file_note', 'HTTP 503', async () => Response.json({}, { status: 503 })],
+    ['change_log', 'HTTP 503', async () => Response.json({}, { status: 503 })],
+    ['file_note', 'HTTP 400', async () => Response.json({}, { status: 400 })],
+    ['change_log', 'an incompatible row', async () => source([{ date: null }])],
+    ['file_note', 'a stalled source', stall],
+    ['change_log', 'a stalled source', stall],
+  ] as const)('loses only the %s rows to %s', async (endpoint, _case, answer) => {
+    vi.useFakeTimers();
+    alleleSource({ ...complete, [endpoint]: answer });
+    const pending = runToolContract(searchAllelesTool, {
+      ...query,
+      includePopulationFrequencies: true,
+    });
+    await vi.runAllTimersAsync();
+    const output = assertTwin(await pending);
+    const kept = endpoint === 'file_note' ? 'change_log' : 'file_note';
+    expect(output.items).toEqual([{ ...row, populationFrequencies: [frequency] }]);
+    expect(output).not.toHaveProperty(field[endpoint]);
+    expect(output[field[kept]]).toEqual(kept === 'file_note' ? notes : changes);
+    expect(output.notices).toEqual([unavailable[endpoint]]);
+  });
+  it.each([
+    ['both reads hang after a prompt allele page', {}, complete.allele, 10_000],
+    [
+      'the deadline arrives during both reads',
+      { name: 'DPYD*9' },
+      // The prefixed name stalls twice and then misses, so its retry leaves under 10 s of the 45.
+      delayed(9_900, async (url) => source(url.searchParams.get('name') === 'eq.*9' ? [row] : [])),
+      45_000,
+    ],
+  ] as const)('returns the alleles when %s', async (_case, name, allele, expected) => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    let attempts = 0;
+    alleleSource({
+      ...complete,
+      allele: (url, init) =>
+        allele !== complete.allele && ++attempts < 3 ? stall(url, init) : allele(url, init),
+      file_note: stall,
+      change_log: stall,
+    });
+    const pending = runToolContract(searchAllelesTool, { ...query, ...name }).then((result) => ({
+      result,
+      elapsed: Date.now() - started,
+    }));
+    await vi.runAllTimersAsync();
+    const { result, elapsed } = await pending;
+    const output = assertTwin(result);
+    expect(output.items).toEqual([row]);
+    expect(output.notices).toEqual([unavailable.file_note, unavailable.change_log]);
+    expect(elapsed).toBe(expected);
+  });
+  it.each(['request', 'retry wait'] as const)(
+    'fails the call when the caller cancels during a %s',
+    async (stage) => {
+      vi.useFakeTimers();
+      const controller = new AbortController();
+      const reason = new Error('caller left');
+      const { requests, running } = alleleSource({
+        ...complete,
+        file_note: (url, init) => {
+          setTimeout(() => controller.abort(reason), 100);
+          return stage === 'request'
+            ? stall(url, init)
+            : Promise.resolve(Response.json({}, { status: 503 }));
+        },
+      });
+      const pending = Promise.resolve(
+        searchAllelesTool.handler(
+          searchAllelesTool.input.parse(query),
+          createMockContext({ signal: controller.signal, errors: searchAllelesTool.errors }),
+        ),
+      ).catch((error: unknown) => error);
+      await vi.runAllTimersAsync();
+      const error = await pending;
+      if (stage === 'retry wait') expect(error).toBe(reason);
+      else expect(error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      expect(requests.filter(({ endpoint }) => endpoint === 'file_note')).toHaveLength(1);
+      expect(running.size).toBe(0);
+    },
+  );
+  it('fails as soon as the frequency join does and leaves no request running', async () => {
+    vi.useFakeTimers();
+    const { requests, running } = alleleSource({
+      ...complete,
+      file_note: stall,
+      population_frequency_view: async () => Response.json({}, { status: 400 }),
+    });
+    const started = Date.now();
+    let ended: { elapsed: number; running: number; sent: number } | undefined;
+    const pending = runToolContract(searchAllelesTool, {
+      ...query,
+      includePopulationFrequencies: true,
+    }).then((result) => {
+      ended = { elapsed: Date.now() - started, running: running.size, sent: requests.length };
+      return result;
+    });
+    await vi.runAllTimersAsync();
+    expect((await pending).structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_query_rejected' } },
+    });
+    expect(ended).toMatchObject({ elapsed: 0, running: 0 });
+    expect(requests).toHaveLength(ended!.sent);
+  });
+  it('fails as soon as any list of frequencies does, while the other lists still run', async () => {
+    vi.useFakeTimers();
+    const alleles = Array.from({ length: 230 }, (_, id) => ({ ...row, id, name: `*${id}` }));
+    const { requests, running } = alleleSource({
+      ...complete,
+      allele: rowsOf(alleles),
+      file_note: stall,
+      population_frequency_view: (url, init) =>
+        url.searchParams.get('name')?.includes('"*100"')
+          ? Promise.resolve(Response.json({}, { status: 400 }))
+          : stall(url, init),
+    });
+    const started = Date.now();
+    let ended: { elapsed: number; running: number; sent: number } | undefined;
+    const pending = runToolContract(searchAllelesTool, {
+      ...query,
+      limit: 230,
+      includePopulationFrequencies: true,
+    }).then((result) => {
+      ended = { elapsed: Date.now() - started, running: running.size, sent: requests.length };
+      return result;
+    });
+    await vi.runAllTimersAsync();
+    expect((await pending).structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_query_rejected' } },
+    });
+    expect(ended).toMatchObject({ elapsed: 0, running: 0 });
+    expect(requests).toHaveLength(ended!.sent);
+  });
+  it('still fails with the allele page, before either read', async () => {
+    const { requests } = alleleSource({
+      ...complete,
+      allele: async () => Response.json({}, { status: 400 }),
+    });
+    const result = await runToolContract(searchAllelesTool, query);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_query_rejected' } },
+    });
+    expect(requests.map(({ endpoint }) => endpoint)).toEqual(['allele']);
+  });
+  it('describes both lists as gene-wide rather than about the returned alleles', () => {
+    const { properties, required } = z.toJSONSchema(searchAllelesTool.output) as any;
+    for (const name of ['definitionNotes', 'definitionChanges']) {
+      expect(properties[name].description).toContain('for the whole gene');
+      expect(properties[name].description).toContain('need not apply to any allele on this page');
+      expect(required).not.toContain(name);
+    }
+  });
+});
+
+describe('selectors containing U+0000', () => {
+  const bad = `PRIVATE${String.fromCharCode(0)}TEXT`;
+  const gene = { geneSymbol: 'CYP2C19' };
+  it.each([
+    {
+      tool: lookupDiplotypeTool,
+      source: 'diplotype.genesymbol',
+      input: { geneSymbol: bad, diplotype: '*1/*2' },
+    },
+    {
+      tool: lookupDiplotypeTool,
+      source: 'diplotype.diplotype',
+      input: { ...gene, diplotype: bad },
+    },
+    { tool: searchAllelesTool, source: 'allele.genesymbol', input: { geneSymbol: bad } },
+    { tool: searchAllelesTool, source: 'allele.name', input: { ...gene, name: bad } },
+    { tool: searchAllelesTool, source: 'allele.name', input: { ...gene, nameContains: bad } },
+    {
+      tool: searchAllelesTool,
+      source: 'allele.clinicalfunctionalstatus',
+      input: { ...gene, clinicalFunctionalStatus: bad },
+    },
+  ])('$tool.name rejects $source before fetching', async ({ tool, source, input }) => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const result = await runToolContract(tool as typeof searchAllelesTool, input);
+    const entry = tool.errors?.find((error) => error.reason === 'invalid_selector');
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: `The ${source} selector contains U+0000. Remove it and retry.`,
+        data: { reason: 'invalid_selector', recovery: { hint: entry?.recovery } },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain(`The ${source} selector contains U+0000.`);
+    expect(JSON.stringify(result.content)).toContain(entry?.recovery);
+    expect(entry?.recovery).not.toContain('mode');
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 

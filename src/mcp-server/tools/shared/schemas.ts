@@ -47,44 +47,22 @@ export const atcIdSchema = z
     'ATC code of 1–7 letters or digits. Seven characters and the source value NA match exactly. Shorter codes match prefixes, including the code itself but excluding NA. The optional ATC: prefix and code accept any casing. Outer whitespace is ignored and blank means unset.',
   );
 
-/** Shared public list inputs; the caller owns the flat root object. */
-export const paginationFields = {
-  limit: z
-    .number()
-    .int()
-    .min(1)
-    .max(Number.MAX_SAFE_INTEGER)
-    .default(25)
-    .describe(
-      'Positive safe-integer row limit; values above 100 are clamped to 100 with a notice (default 25).',
-    ),
-  offset: z
-    .number()
-    .int()
-    .min(0)
-    .max(Number.MAX_SAFE_INTEGER)
-    .default(0)
-    .describe('Zero-based offset; use nextOffset to continue (default 0).'),
-};
+/** Continuation offset shared by every list input. */
+export const offsetSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(Number.MAX_SAFE_INTEGER)
+  .default(0)
+  .describe('Zero-based offset; use nextOffset to continue (default 0).');
 
-/** Recommendations have a smaller public page budget. */
-export const recommendationPaginationFields = {
-  ...paginationFields,
-  limit: z
-    .number()
-    .int()
-    .min(1)
-    .max(Number.MAX_SAFE_INTEGER)
-    .default(10)
-    .describe(
-      'Positive safe-integer recommendation limit; values above 50 are clamped to 50 with a notice (default 10).',
-    ),
-};
+/** Page size as applied. It states no cap, so a cap can change without changing an output schema. */
+export const appliedLimitSchema = z.number().int().min(1).describe('Applied page size.');
 
 /** Public page metadata preserves unknown counts and past-end offsets. */
 export const pageSchema = z
   .object({
-    limit: z.number().int().min(1).max(100).describe('Effective requested page size.'),
+    limit: appliedLimitSchema,
     offset: z
       .number()
       .int()
@@ -120,5 +98,5 @@ export const cappedEnrichmentFields = {
   ...sharedEnrichmentFields,
   truncated: z.boolean().describe('Whether more matching rows remain after this page.'),
   shown: z.number().int().min(0).describe('Number of returned rows, equal to page.returned.'),
-  cap: z.number().int().min(1).max(100).describe('Effective public page limit.'),
+  cap: z.number().int().min(1).describe('Applied page size, equal to page.limit.'),
 };

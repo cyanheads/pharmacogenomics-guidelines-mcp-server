@@ -18,6 +18,12 @@
       "title": "Allow large gene panels",
       "description": "Accept up to 25 genes per map. Disable to limit maps to 10 genes.",
       "default": true
+    },
+    "clamp_limits": {
+      "type": "boolean",
+      "title": "Reduce oversized page limits",
+      "description": "Reduce a page limit above its cap to the cap, with a notice. Disable to reject it instead.",
+      "default": true
     }
   },
   "mcpServers": {
@@ -26,7 +32,8 @@
       "args": ["-y", "@cyanheads/pharmacogenomics-guidelines-mcp-server"],
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
-        "PGX_LARGE_GENE_PANELS": "${user_config.large_gene_panels}"
+        "PGX_LARGE_GENE_PANELS": "${user_config.large_gene_panels}",
+        "PGX_CLAMP_LIMITS": "${user_config.clamp_limits}"
       }
     }
   }

@@ -2,19 +2,20 @@
  * @fileoverview Source-only recommendation matching with bounded completeness checks.
  * @module services/cpic/recommendations
  */
-import {
-  JsonRpcErrorCode,
-  McpError,
-  serializationError,
-  validationError,
-} from '@cyanheads/mcp-ts-core/errors';
+import { serializationError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { type CpicWorkflow, queryTooBroad } from './cpic-service.js';
-import { type DrugSelector, findDrugGuidelines, resolveDrug } from './discovery.js';
+import {
+  countRetired,
+  type DrugSelector,
+  findDrugGuidelines,
+  resolveDrug,
+  toLists,
+} from './discovery.js';
 import { resolveDiplotype } from './evidence.js';
 import { type IncompleteMatch, summarizeIncompleteMatches } from './incomplete-matches.js';
 import { emptyPageNotice } from './notices.js';
 import { clinicalCaveat } from './provenance.js';
-import type { CpicFilter, CpicQuery } from './query.js';
+import { type CpicFilter, type CpicQuery, rejectNul } from './query.js';
 import type { DiplotypeKey, Drug, Recommendation, TestAlert } from './records.js';
 
 /** An explicitly supplied gene result, never inferred from another result kind. */
@@ -50,19 +51,17 @@ const exploratoryNotice =
 async function noTableNotice(workflow: CpicWorkflow, drug: Drug): Promise<string> {
   const fallback =
     'This CPIC drug has no tabulated recommendation rows. Call pgx_get_guideline by drug to inspect source guideline coverage.';
-  try {
-    const guidelines = await findDrugGuidelines(workflow, drug);
-    if (guidelines.length === 0) return fallback;
-    const consultation = guidelines.map((guideline) =>
-      guideline.url
-        ? `${guideline.name} (${guideline.url})`
-        : `${guideline.name} (pgx_get_guideline by ID ${guideline.id})`,
-    );
-    return `This CPIC drug has no tabulated recommendation rows. Consult the source guidelines. ${consultation.join(' | ')}`;
-  } catch (error) {
-    if (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled) throw error;
-    return `${fallback} Guideline details could not be retrieved during this call.`;
-  }
+  const coverage = await workflow.optional((side) => findDrugGuidelines(side, drug));
+  if (!coverage) return `${fallback} Guideline details could not be retrieved during this call.`;
+  const { guidelines, pairs } = coverage;
+  if (guidelines.length === 0) return fallback;
+  const consultation = guidelines.map(({ id, name, url }) => {
+    if (!url) return `${name} (pgx_get_guideline by ID ${id})`;
+    const linked = pairs.filter((pair) => pair.guidelineurl === url);
+    const retired = countRetired(linked);
+    return `${name} (${url})${retired > 0 ? ` [CPIC marks ${retired} of ${linked.length} gene–drug pairs linking this drug to this guideline as Retired]` : ''}`;
+  });
+  return `This CPIC drug has no tabulated recommendation rows. Consult the source guidelines. ${consultation.join(' | ')}`;
 }
 
 function decimal(value: string): string | null {
@@ -271,8 +270,31 @@ function matchesResult(
   );
 }
 
+/**
+ * Look up drug names, which only label rows that are already complete. CPIC fails on a list of 200
+ * IDs, so each request takes at most 100. A failed request loses only its own names and adds its IDs
+ * to `unavailable`. An ID that CPIC answers without a record has no name and is not counted.
+ */
+async function findDrugNames(workflow: CpicWorkflow, ids: string[]) {
+  const names = new Map<string, string>();
+  let unavailable = 0;
+  await Promise.all(
+    toLists(ids, 100).map(async (value) => {
+      const drugs = await workflow.optional((side) =>
+        side.scan('drug', { filters: [{ column: 'drugid', operator: 'in', value }] }),
+      );
+      if (!drugs) unavailable += value.length;
+      else for (const drug of drugs) names.set(drug.drugid, drug.name);
+    }),
+  );
+  return { names, unavailable };
+}
+
 /** Retrieve exploratory source rows or require every genetic prerequisite before matching. */
 export async function getRecommendations(workflow: CpicWorkflow, input: RecommendationQuery) {
+  // A scalar result's gene reaches CPIC only after the drug's own requests, so check it first.
+  if (input.phenotype !== undefined || input.activityScore !== undefined)
+    rejectNul('gene', 'symbol', input.geneSymbol);
   const alertsView = input.view === 'test_alerts';
   const endpoint = alertsView ? 'test_alert' : 'recommendation';
   const noMatchNotice = alertsView
@@ -309,6 +331,15 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
     return alertsView
       ? 'This CPIC drug has no tabulated test alerts. Call pgx_get_guideline by drug to inspect source guideline coverage.'
       : noTableNotice(workflow, drug);
+  }
+  let drugNames = new Map<string, string>();
+  /** Name each alert from the CPIC drug record with its drugid, keeping the alert's row version. */
+  function nameAlerts(rows: Recommendation[]): (TestAlert & { drugName?: string })[] {
+    // The selected endpoint schema validates these records before matching.
+    return (rows as TestAlert[]).map((row) => {
+      const drugName = row.drugid == null ? undefined : drugNames.get(row.drugid);
+      return drugName === undefined ? row : workflow.join(row, { drugName });
+    });
   }
   const geneResolutions: Resolution[] = [];
   const incompleteMatches: IncompleteMatch[] = [];
@@ -350,8 +381,7 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
       ...matchedPage,
       ...(alertsView && {
         items: [],
-        // The selected endpoint schema validates these records before matching.
-        alerts: matchedPage.items as TestAlert[],
+        alerts: nameAlerts(matchedPage.items),
         incompleteAlerts: incompletePage.items.map(({ recommendationId, ...rest }) => ({
           testAlertId: recommendationId,
           ...rest,
@@ -369,11 +399,11 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
   const hasDrug = input.drugId !== undefined || input.drugName !== undefined;
   const drugs = hasDrug ? await resolveDrug(workflow, input) : [];
   if (drugs.length > 1)
-    throw validationError('The exact drug name identifies multiple source drugs.', {
-      reason: 'ambiguous_drug',
-      candidates: drugs,
-      retryable: false,
-    });
+    throw validationError(
+      `The exact drug name identifies multiple source drugs. Candidates: ${JSON.stringify(drugs)}.`,
+      { reason: 'ambiguous_drug', candidates: drugs, retryable: false },
+      { literals: drugs.map(({ drugid }) => drugid) },
+    );
   if (hasDrug && drugs.length === 0) {
     notices.push(
       'No exact CPIC drug resolved. Call pgx_search_pairs with a drugName substring to discover source names and identifiers.',
@@ -381,9 +411,17 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
     return finish('no_match', []);
   }
   const drug = drugs[0];
+  if (drug) drugNames.set(drug.drugid, drug.name);
   const filters: CpicFilter[] = drug
     ? [{ column: 'drugid', operator: 'eq', value: drug.drugid }]
     : [];
+  /** Tell a drug with no rows at all from one the genetic search missed. The no-match stands either way. */
+  async function emptyMatchNotice(drug: Drug): Promise<string | undefined> {
+    const table = await workflow.optional((side) => side.page(endpoint, { filters, limit: 1 }));
+    if (!table)
+      return `${noMatchNotice} Whether this drug has any tabulated rows could not be checked during this call.`;
+    return table.page.total === 0 ? tableNotice(drug) : undefined;
+  }
   const hasResult =
     input.phenotype !== undefined ||
     input.activityScore !== undefined ||
@@ -410,7 +448,7 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
     return {
       status: 'exploratory' as const,
       items: result.items,
-      ...(alertsView && { items: [], alerts: result.items as TestAlert[], incompleteAlerts: [] }),
+      ...(alertsView && { items: [], alerts: nameAlerts(result.items), incompleteAlerts: [] }),
       page: result.page,
       incompleteMatches,
       incompleteDrugs: [],
@@ -509,10 +547,8 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
   } else rows = input.mode === 'drug' ? await workflow.scan(endpoint, { filters }) : [];
   validateRows(rows);
   if (drug && rows.length === 0 && input.mode !== 'results') {
-    const tableEmpty =
-      input.mode === 'drug' ||
-      (await workflow.page(endpoint, { filters, limit: 1 })).page.total === 0;
-    if (tableEmpty) notices.push(await tableNotice(drug));
+    const notice = await (input.mode === 'drug' ? tableNotice(drug) : emptyMatchNotice(drug));
+    if (notice) notices.push(notice);
   }
   const availableGenes = [...new Set(rows.flatMap((row) => Object.keys(row.lookupkey ?? {})))];
   rows = selectPopulation(rows);
@@ -526,17 +562,19 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
   let supplied = input.geneResults ?? {};
   if (input.phenotype !== undefined || input.activityScore !== undefined) {
     const gene = input.geneSymbol ?? (availableGenes.length === 1 ? availableGenes[0] : undefined);
-    if (!gene)
+    if (gene)
+      supplied = {
+        [gene]:
+          input.phenotype !== undefined
+            ? { kind: 'phenotype', value: input.phenotype }
+            : { kind: 'activityScore', value: input.activityScore as string },
+      };
+    // An empty table has no gene to choose, and its notice already answers the call.
+    else if (availableGenes.length > 0)
       throw validationError(
         `An explicit gene is required for this result. Available genes: ${JSON.stringify(availableGenes)}.`,
         { reason: 'gene_required', availableGenes, retryable: false },
       );
-    supplied = {
-      [gene]:
-        input.phenotype !== undefined
-          ? { kind: 'phenotype', value: input.phenotype }
-          : { kind: 'activityScore', value: input.activityScore as string },
-    };
   }
   const resolution =
     input.mode !== 'genotype'
@@ -555,12 +593,10 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
   if (input.mode === 'results') {
     rows = await collectCandidates(workflow, filters, resolution.candidates, new Map(), endpoint);
     validateRows(rows);
-    if (
-      drug &&
-      rows.length === 0 &&
-      (await workflow.page(endpoint, { filters, limit: 1 })).page.total === 0
-    )
-      notices.push(await tableNotice(drug));
+    if (drug && rows.length === 0) {
+      const notice = await emptyMatchNotice(drug);
+      if (notice) notices.push(notice);
+    }
     rows = selectPopulation(rows);
   }
   const matched: Recommendation[] = [];
@@ -609,27 +645,26 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
     }
     matched.push(row);
   }
-  if (alertsView && incompleteMatches.length > 0) {
-    const drugNames = new Map<string, string>();
-    if (drug) drugNames.set(drug.drugid, drug.name);
-    else {
-      const ids = [
-        ...new Set(incompleteMatches.flatMap(({ drugId }) => (drugId === null ? [] : [drugId]))),
-      ];
-      if (ids.length > 0) {
-        const names = await workflow.scan('drug', {
-          filters: [{ column: 'drugid', operator: 'in', value: ids }],
-        });
-        for (const source of names) drugNames.set(source.drugid, source.name);
-      }
+  if (incompleteMatches.length) notices.push(incompleteResultNotice);
+  if (!matched.length && !incompleteMatches.length && !notices.length) notices.push(noMatchNotice);
+  if (alertsView) {
+    if (!drug) {
+      // Every alert is settled by now, so this lookup can only spend what the alerts left over.
+      const ids = new Set<string>();
+      for (const { drugid } of pageRows(matched, input).items) if (drugid != null) ids.add(drugid);
+      for (const { drugId } of incompleteMatches) if (drugId !== null) ids.add(drugId);
+      const { names, unavailable } = await findDrugNames(workflow, [...ids]);
+      drugNames = names;
+      if (unavailable > 0)
+        notices.push(
+          `CPIC drug names could not be retrieved for ${unavailable} of ${ids.size} drug IDs in this result. Those records keep their drug IDs without drugName. Repeat the call to look the names up again.`,
+        );
     }
     for (const diagnostic of incompleteMatches) {
       const name = diagnostic.drugId === null ? undefined : drugNames.get(diagnostic.drugId);
       if (name !== undefined) diagnostic.drugName = name;
     }
   }
-  if (incompleteMatches.length) notices.push(incompleteResultNotice);
-  if (!matched.length && !incompleteMatches.length && !notices.length) notices.push(noMatchNotice);
   return finish(
     matched.length ? 'matched' : incompleteMatches.length ? 'incomplete' : 'no_match',
     matched,

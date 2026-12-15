@@ -13,14 +13,16 @@ import {
   searchPairs,
 } from '@/services/cpic/index.js';
 import { formatLossless, renderLossless } from '../shared/lossless-renderer.js';
+import { clampLimit, limitField, pageLimits } from '../shared/page-limits.js';
 import {
+  appliedLimitSchema,
   atcIdSchema,
   cappedEnrichmentFields,
   drugIdSchema,
+  offsetSchema,
   optionalText,
   optionalTextSchema,
   pageSchema,
-  paginationFields,
   rxnormIdSchema,
 } from '../shared/schemas.js';
 
@@ -59,7 +61,6 @@ const queryFields = {
     .boolean()
     .default(false)
     .describe('Include Retired pairs; also included when cpicLevel is Retired.'),
-  ...paginationFields,
 };
 /** Search evaluated pairs; every filter combines with AND. */
 export const pgxSearchPairs = tool('pgx_search_pairs', {
@@ -67,7 +68,7 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
   description:
     'Search evaluated gene–drug pairs by gene, literal drug-name substring, exact drug or RxNorm ID, ATC prefix or code, evaluation level or testing label. Filters combine with AND. Identifiers never fall back to name-only search. Results include source drug identifiers and guideline links for pgx_get_guideline. A pair evaluation is not a prescribing recommendation. Follow nextOffset to continue.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object(queryFields),
+  input: z.object({ ...queryFields, limit: limitField(pageLimits.pairs), offset: offsetSchema }),
   output: z.object({
     items: z
       .array(
@@ -85,6 +86,8 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
     effectiveQuery: z
       .object({
         ...queryFields,
+        limit: appliedLimitSchema,
+        offset: offsetSchema,
         atcMatch: z
           .enum(['prefix', 'exact'])
           .optional()
@@ -98,6 +101,13 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
     notices: { render: (v) => renderLossless(v, 'notices') },
   },
   errors: [
+    {
+      reason: 'invalid_selector',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A text selector contains U+0000.',
+      recovery: 'Remove U+0000 from the selector named in the error, then retry pgx_search_pairs.',
+      thrownBy: 'service',
+    },
     {
       reason: 'query_too_broad',
       code: JsonRpcErrorCode.ValidationError,
@@ -135,9 +145,10 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
   async handler(input, ctx) {
     const { atcId: rawAtcId, ...filters } = input;
     const atcId = optionalText(rawAtcId)?.replace(/^ATC:/i, '').toUpperCase();
+    const limit = clampLimit(pageLimits.pairs, input.limit, ctx);
     const query = {
       ...filters,
-      limit: Math.min(input.limit, 100),
+      limit: limit.applied,
       ...(atcId
         ? { atcId, atcMatch: atcId.length === 7 || atcId === 'NA' ? 'exact' : 'prefix' }
         : {}),
@@ -150,8 +161,7 @@ export const pgxSearchPairs = tool('pgx_search_pairs', {
     if (query.geneSymbol) query.geneSymbol = query.geneSymbol.toUpperCase();
     if (query.rxnormId) query.rxnormId = query.rxnormId.replace(/^RxNorm:/i, '');
     const result = await getCpicService().workflow(ctx, (workflow) => searchPairs(workflow, query));
-    const notices: string[] =
-      input.limit > 100 ? ['Requested limit clamped to the 100-row cap.'] : [];
+    const notices = [...limit.notices];
     if (result.items.length === 0)
       notices.push(
         emptyPageNotice(

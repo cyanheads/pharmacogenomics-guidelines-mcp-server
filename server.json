@@ -29,6 +29,13 @@
           "default": "true"
         },
         {
+          "name": "PGX_CLAMP_LIMITS",
+          "description": "Reduce a page limit above its cap to the cap, with a notice. Set false to reject it instead.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -50,6 +57,13 @@
         {
           "name": "PGX_LARGE_GENE_PANELS",
           "description": "Accept up to 25 genes per map. Set false to limit maps to 10 genes.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "PGX_CLAMP_LIMITS",
+          "description": "Reduce a page limit above its cap to the cap, with a notice. Set false to reject it instead.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

@@ -7,6 +7,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
+  containsNul,
   DiplotypeSchema,
   type ExplicitGeneResult,
   getCpicService,
@@ -17,13 +18,15 @@ import {
   TestAlertSchema,
 } from '@/services/cpic/index.js';
 import { formatLossless, renderLossless } from '../shared/lossless-renderer.js';
+import { clampLimit, limitField, pageLimits } from '../shared/page-limits.js';
 import {
+  appliedLimitSchema,
   cappedEnrichmentFields,
   drugIdSchema,
+  offsetSchema,
   optionalText,
   optionalTextSchema,
   pageSchema,
-  recommendationPaginationFields,
 } from '../shared/schemas.js';
 
 const largePanels = createCounter(
@@ -122,16 +125,9 @@ const inputSchema = z.object({
     200,
     'Exact source population after outer whitespace trimming; all matching rows are retained.',
   ),
-  ...recommendationPaginationFields,
-  incompleteLimit: z
-    .number()
-    .int()
-    .min(1)
-    .max(Number.MAX_SAFE_INTEGER)
-    .default(25)
-    .describe(
-      'Positive safe-integer incomplete diagnostic limit; values above 100 are clamped to 100 with a notice (default 25).',
-    ),
+  limit: limitField(pageLimits.recommendations),
+  offset: offsetSchema,
+  incompleteLimit: limitField(pageLimits.incomplete),
   incompleteOffset: z
     .number()
     .int()
@@ -192,7 +188,18 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
         'Complete source records; matched rows have every required gene result explicitly supplied.',
       ),
     alerts: z
-      .array(TestAlertSchema)
+      .array(
+        TestAlertSchema.extend({
+          drugName: z
+            .string()
+            .optional()
+            .describe(
+              'Name from the CPIC drug record with this drugid, added to the source alert. Absent when drugid is null or has no drug record, or when a notice reports that names could not be retrieved.',
+            ),
+        }).describe(
+          'Source example test alert with its drug name; distinct from prescribing recommendations.',
+        ),
+      )
       .optional()
       .describe(
         'Complete source alerts in test_alerts view only; recommendation items remain empty.',
@@ -248,7 +255,9 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
     provenance: provenanceSchema,
   }),
   enrichment: {
-    effectiveQuery: inputSchema.describe('Normalized selectors and effective page defaults.'),
+    effectiveQuery: inputSchema
+      .extend({ limit: appliedLimitSchema, incompleteLimit: appliedLimitSchema })
+      .describe('Normalized selectors and applied page bounds.'),
     ...cappedEnrichmentFields,
   },
   enrichmentTrailer: {
@@ -259,7 +268,7 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Selectors are missing, conflicting, blank or mixed between modes.',
+      when: 'Selectors are missing, conflicting, blank or mixed between modes, or one that CPIC would receive contains U+0000.',
       recovery:
         'Call pgx_list_reference with topic input_formats, then retry this tool with only the selectors required for the chosen mode.',
     },
@@ -267,7 +276,7 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
       reason: 'gene_required',
       code: JsonRpcErrorCode.ValidationError,
       thrownBy: 'service',
-      when: 'A scalar result cannot identify a unique gene.',
+      when: 'A scalar result has no geneSymbol and the drug has rows for several genes.',
       recovery:
         'Call pgx_list_reference with topic phenotypes for a gene listed in the error, then retry pgx_get_recommendations with geneSymbol or geneResults.',
     },
@@ -277,7 +286,7 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
       thrownBy: 'service',
       when: 'An exact drug name identifies several drug records.',
       recovery:
-        'Call pgx_search_pairs with the drugName, then retry pgx_get_recommendations with one returned drugId.',
+        'Retry pgx_get_recommendations with one candidate drugid as drugId, and omit drugName.',
     },
     {
       reason: 'unsupported_gene_result',
@@ -341,6 +350,11 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
         const gene = key.trim().toUpperCase();
         if (!gene)
           throw ctx.fail('invalid_selector', `${name} entry ${index + 1} has a blank gene key.`);
+        if (containsNul([key, value]))
+          throw ctx.fail(
+            'invalid_selector',
+            `${name} entry ${index + 1} contains U+0000. Remove it and retry.`,
+          );
         if (Object.hasOwn(normalized, gene))
           throw ctx.fail(
             'invalid_selector',
@@ -425,12 +439,14 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
       ctx.log.info('Accepted large gene panel', dimensions);
       largePanels.add(1, dimensions);
     }
+    const limit = clampLimit(pageLimits.recommendations, input.limit, ctx);
+    const incompleteLimit = clampLimit(pageLimits.incomplete, input.incompleteLimit, ctx);
     const effectiveQuery: RecommendationQuery = {
       mode: input.mode,
       ...(input.view !== undefined && { view: input.view }),
-      limit: Math.min(input.limit, 50),
+      limit: limit.applied,
       offset: input.offset,
-      incompleteLimit: Math.min(input.incompleteLimit, 100),
+      incompleteLimit: incompleteLimit.applied,
       incompleteOffset: input.incompleteOffset,
       ...(drugName !== undefined && { drugName }),
       ...(drugId !== undefined && { drugId }),
@@ -446,13 +462,7 @@ export const getRecommendationsTool = tool('pgx_get_recommendations', {
     );
     ctx.enrich({
       effectiveQuery,
-      notices: [
-        ...notices,
-        ...(input.limit > 50 ? ['Requested limit clamped to the 50-row cap.'] : []),
-        ...(input.incompleteLimit > 100
-          ? ['Requested incompleteLimit clamped to the 100-row cap.']
-          : []),
-      ],
+      notices: [...notices, ...limit.notices, ...incompleteLimit.notices],
       truncated: result.page.nextOffset !== null,
       shown: result.page.returned,
       cap: effectiveQuery.limit,

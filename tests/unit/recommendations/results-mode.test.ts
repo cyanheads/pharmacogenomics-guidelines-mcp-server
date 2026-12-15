@@ -7,10 +7,22 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
 import { initCpicService } from '@/services/cpic/cpic-service.js';
-import { failure, recommendation, reference, success, upstream } from './fixtures.js';
+import {
+  diplotype,
+  failure,
+  intercept,
+  recommendation,
+  reference,
+  success,
+  thrown,
+  upstream,
+} from './fixtures.js';
 
 beforeEach(() => initCpicService());
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 it('rejects an incompatible kind before querying source values', async () => {
   const { calls } = upstream({
@@ -285,42 +297,42 @@ it('pages matched and incomplete results independently without losing global sta
 });
 
 it('clamps both page budgets independently before slicing complete matched and diagnostic sets', async () => {
-  const rows = Array.from({ length: 159 }, (_, i) =>
-    recommendation(i + 1, i < 55 ? { G: 'Poor' } : { G: 'Poor', MISSING: 'Normal' }),
+  const rows = Array.from({ length: 509 }, (_, i) =>
+    recommendation(i + 1, i < 405 ? { G: 'Poor' } : { G: 'Poor', MISSING: 'Normal' }),
   );
   upstream({ recommendations: rows, references: [reference('G', 'Poor')] });
   const input = {
     mode: 'results' as const,
     geneSymbol: 'G',
     phenotype: 'Poor',
-    limit: 51,
-    incompleteLimit: 101,
+    limit: 401,
+    incompleteLimit: 2001,
   };
   expect(await success(input)).toMatchObject({
-    effectiveQuery: { limit: 50, incompleteLimit: 100 },
-    cap: 50,
-    items: rows.slice(0, 50),
-    page: { limit: 50, total: 55, nextOffset: 50 },
-    incompletePage: { limit: 100, total: 104, nextOffset: 100 },
+    effectiveQuery: { limit: 400, incompleteLimit: 2000 },
+    cap: 400,
+    items: rows.slice(0, 400),
+    page: { limit: 400, total: 405, nextOffset: 400 },
+    incompletePage: { limit: 2000, total: 104, returned: 104, nextOffset: null },
     notices: expect.arrayContaining([
-      'Requested limit clamped to the 50-row cap.',
-      'Requested incompleteLimit clamped to the 100-row cap.',
+      'Requested limit 401 was reduced to 400, the most this tool returns per call.',
+      'Requested incompleteLimit 2001 was reduced to 2000, the most this tool returns per call.',
     ]),
   });
-  expect(await success({ ...input, offset: 50, incompleteOffset: 100 })).toMatchObject({
-    items: rows.slice(50, 55),
+  expect(await success({ ...input, offset: 400, incompleteOffset: 100 })).toMatchObject({
+    items: rows.slice(400, 405),
     page: { nextOffset: null },
     incompletePage: { returned: 4, nextOffset: null },
   });
-  expect(await success({ ...input, offset: 54, incompleteOffset: 103 })).toMatchObject({
-    items: [rows[54]],
-    incompleteMatches: [{ recommendationId: 159, missingGenes: ['MISSING'] }],
+  expect(await success({ ...input, offset: 404, incompleteOffset: 103 })).toMatchObject({
+    items: [rows[404]],
+    incompleteMatches: [{ recommendationId: 509, missingGenes: ['MISSING'] }],
   });
   expect(await success({ ...input, offset: 999, incompleteOffset: 999 })).toMatchObject({
     status: 'matched',
     items: [],
     incompleteMatches: [],
-    page: { total: 55 },
+    page: { total: 405 },
     incompletePage: { total: 104 },
   });
 });
@@ -386,4 +398,53 @@ it.each([
   const { fetch } = upstream({});
   await failure(input, 'invalid_selector');
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(
+  (['recommendations', 'test_alerts'] as const).flatMap((view) => [
+    { view, mode: 'results' as const, geneSymbol: 'G', phenotype: 'Poor' },
+    { view, mode: 'genotype' as const, genotype: { G: '*1/*2' } },
+  ]),
+)('keeps an established no match when the drug table check fails: %j', async (input) => {
+  vi.useFakeTimers();
+  const serve = () =>
+    upstream({
+      references: [reference('G', 'Poor')],
+      diplotypes: [diplotype('G', '*1/*2', 'Poor')],
+    });
+  const table = input.view === 'test_alerts' ? '/v1/test_alert' : '/v1/recommendation';
+  const isTableCheck = (url: URL) =>
+    url.pathname === table && url.searchParams.get('limit') === '2';
+
+  const checked = serve();
+  expect(await success({ ...input, drugId: 'D1' })).toMatchObject({
+    status: 'no_match',
+    notices: [expect.stringContaining('This CPIC drug has no tabulated')],
+  });
+  expect(checked.calls.filter(isTableCheck)).toHaveLength(1);
+
+  const failing = serve();
+  intercept(failing, isTableCheck, async () => Response.json({}, { status: 503 }));
+  const pending = success({ ...input, drugId: 'D1' });
+  await vi.runAllTimersAsync();
+  expect(await pending).toMatchObject({
+    status: 'no_match',
+    page: { total: 0 },
+    notices: [
+      expect.stringMatching(
+        /^No (recommendations|test alerts) matched\. .* Whether this drug has any tabulated rows could not be checked during this call\.$/,
+      ),
+    ],
+  });
+  expect(failing.calls.filter(isTableCheck)).toHaveLength(3);
+
+  const controller = new AbortController();
+  const reason = new Error('caller left');
+  intercept(serve(), isTableCheck, async () => {
+    setTimeout(() => controller.abort(reason), 100);
+    return Response.json({}, { status: 503 });
+  });
+  const cancelled = thrown({ ...input, drugId: 'D1' }, controller.signal);
+  await vi.runAllTimersAsync();
+  expect(await cancelled).toBe(reason);
 });

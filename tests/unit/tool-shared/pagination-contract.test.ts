@@ -5,6 +5,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { Parser } from 'commonmark';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { pgxGetGuideline } from '@/mcp-server/tools/definitions/pgx-get-guideline.tool.js';
+import { pgxSearchPairs } from '@/mcp-server/tools/definitions/pgx-search-pairs.tool.js';
 import { searchAllelesTool } from '@/mcp-server/tools/definitions/search-alleles.tool.js';
 import { initCpicService } from '@/services/cpic/cpic-service.js';
 
@@ -66,6 +67,9 @@ function network(size = 40, text = '東京🧬'.repeat(160), unknown = false) {
       rows = frequencies.filter((row) =>
         (url.searchParams.get('name') ?? '').includes(`"${row.name}"`),
       );
+    const drugIds = url.searchParams.get('drugid');
+    if (endpoint === 'drug' && drugIds?.startsWith('in.'))
+      rows = drugs.filter((row) => drugIds.includes(`"${row.drugid}"`));
     const page = rows.slice(offset, offset + limit);
     return Response.json(page, {
       headers: unknown
@@ -127,15 +131,55 @@ it('defaults guidelines to counted descriptors and independently pages related p
 
 it('clamps safe positive limits before fetching', async () => {
   const { fetch } = network(1, 'small');
-  const result = await runToolContract(searchAllelesTool, { geneSymbol: 'G', limit: 101 });
+  const result = await runToolContract(searchAllelesTool, { geneSymbol: 'G', limit: 5000 });
   expect(result.isError).not.toBe(true);
   expect(result.structuredContent).toMatchObject({
-    cap: 100,
-    effectiveQuery: { limit: 100 },
-    notices: [expect.stringContaining('100')],
+    cap: 400,
+    effectiveQuery: { limit: 400 },
+    notices: ['Requested limit 5000 was reduced to 400, the most this tool returns per call.'],
   });
-  expect(new URL(fetch.mock.calls[0]?.[0] ?? '').searchParams.get('limit')).toBe('101');
+  expect(new URL(fetch.mock.calls[0]?.[0] ?? '').searchParams.get('limit')).toBe('401');
 });
+
+it.each([
+  {
+    tool: searchAllelesTool,
+    input: { geneSymbol: 'G', includePopulationFrequencies: true },
+    size: 900,
+    returned: [400, 400, 100],
+  },
+  { tool: pgxSearchPairs, input: {}, size: 1101, returned: [1000, 101] },
+])(
+  'recovers every $tool.name row once by following nextOffset from a clamped page',
+  async ({ tool, input, size, returned }) => {
+    const { alleles, drugs, frequencies, pairs } = network(size, 'small');
+    const rows: unknown[] = [];
+    const sizes: number[] = [];
+    let offset: number | null = 0;
+    while (offset !== null && sizes.length < 5) {
+      const output = assertSurfaces(
+        await runToolContract(tool as typeof searchAllelesTool, {
+          ...(input as { geneSymbol: string }),
+          limit: 5000,
+          offset,
+        }),
+      );
+      const page = output.page as { nextOffset: number | null; returned: number };
+      rows.push(...(output.items as unknown[]));
+      sizes.push(page.returned);
+      offset = page.nextOffset;
+    }
+    expect(sizes).toEqual(returned);
+    expect(rows).toEqual(
+      tool === searchAllelesTool
+        ? alleles.map((row, i) => ({
+            ...row,
+            populationFrequencies: frequencies.slice(i * 3, i * 3 + 3),
+          }))
+        : pairs.map((row, i) => ({ ...row, drug: drugs[i] })),
+    );
+  },
+);
 
 function assertSurfaces(result: Awaited<ReturnType<typeof runToolContract>>) {
   expect(result.isError).not.toBe(true);
@@ -218,21 +262,28 @@ it('keeps variant and frequency origins separate through a second allele page', 
   const definition = { id: 7, name: '*2', genesymbol: 'G', version: 3 };
   const allele = { id: 12, name: '*2', genesymbol: 'G', definitionid: 7, version: 2 };
   const frequency = { genesymbol: 'G', name: '*2', population_group: 'A', version: 6 };
+  const entry = { type: 'ALLELE_DEFINITION', entityid: 'G', note: 'source' };
+  const note = { ...entry, ordinal: 0, version: 7 };
+  const change = { ...entry, date: '2024-01-11', version: 8 };
+  const requests: URL[] = [];
   vi.stubGlobal('fetch', async (input: string) => {
     const url = new URL(input);
-    if (url.pathname.endsWith('/allele')) {
-      expect(url.searchParams.get('offset')).toBe('1');
-      expect(url.searchParams.get('select')).toContain('allele_location_value');
-      return Response.json(
-        [{ ...allele, allele_definition: { ...definition, allele_location_value: [variant] } }],
-        {
-          headers: { 'content-range': '1-1/2' },
-        },
-      );
+    requests.push(url);
+    switch (url.pathname) {
+      case '/v1/allele':
+        return Response.json(
+          [{ ...allele, allele_definition: { ...definition, allele_location_value: [variant] } }],
+          { headers: { 'content-range': '1-1/2' } },
+        );
+      case '/v1/population_frequency_view':
+        return Response.json([frequency]);
+      case '/v1/file_note':
+        return Response.json([note]);
+      case '/v1/change_log':
+        return Response.json([change]);
+      default:
+        throw new Error(`Unexpected source path ${url.pathname}`);
     }
-    expect(url.pathname).toBe('/v1/population_frequency_view');
-    expect(url.searchParams.get('name')).toBe('in.("*2")');
-    return Response.json([frequency]);
   });
   const output = assertSurfaces(
     await runToolContract(searchAllelesTool, {
@@ -252,6 +303,11 @@ it('keeps variant and frequency origins separate through a second allele page', 
       populationFrequencies: [frequency],
     },
   ]);
+  expect(output).toMatchObject({ definitionNotes: [note], definitionChanges: [change] });
+  expect(requests).toHaveLength(4);
+  expect(requests[0]?.searchParams.get('offset')).toBe('1');
+  expect(requests[0]?.searchParams.get('select')).toContain('allele_location_value');
+  expect(requests[1]?.searchParams.get('name')).toBe('in.("*2")');
   expect(output.provenance).toMatchObject({
     rowVersions: expect.arrayContaining([
       { path: '/items/0', requestIndex: 0, version: 2 },
@@ -259,6 +315,8 @@ it('keeps variant and frequency origins separate through a second allele page', 
       { path: '/items/0/definitionVariants/0', requestIndex: 0, version: 4 },
       { path: '/items/0/definitionVariants/0/sequence_location', requestIndex: 0, version: 5 },
       { path: '/items/0/populationFrequencies/0', requestIndex: 1, version: 6 },
+      { path: '/definitionNotes/0', requestIndex: 2, version: 7 },
+      { path: '/definitionChanges/0', requestIndex: 3, version: 8 },
     ]),
   });
   expect(output.page).toEqual({ limit: 1, offset: 1, total: 2, returned: 1, nextOffset: null });
@@ -334,6 +392,15 @@ it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity])(
     expect(fetch).not.toHaveBeenCalled();
   },
 );
+
+it('reads a limit sent as a digit string', async () => {
+  network(3, 'small');
+  const result = await runToolContract(searchAllelesTool, {
+    geneSymbol: 'G',
+    limit: '2' as unknown as number,
+  });
+  expect(assertSurfaces(result)).toMatchObject({ cap: 2, shown: 2, page: { nextOffset: 2 } });
+});
 
 it.each(['drugs', 'pairs'] as const)(
   'rejects %s without by=id using declared recovery before fetch',
@@ -451,12 +518,12 @@ it('records real provenance and omits joins when the flag is explicitly false', 
   const { alleles, fetch } = network(100);
   const result = await runToolContract(searchAllelesTool, {
     geneSymbol: 'G',
-    limit: 101,
+    limit: 401,
     includePopulationFrequencies: false,
   });
   const output = assertSurfaces(result);
   expect(output).toMatchObject({
-    cap: 100,
+    cap: 400,
     shown: 100,
     truncated: false,
     effectiveQuery: { includePopulationFrequencies: false },

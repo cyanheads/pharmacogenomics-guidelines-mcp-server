@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
 import { initCpicService } from '@/services/cpic/cpic-service.js';
 import { sanitizeLogBindings } from '../../../node_modules/@cyanheads/mcp-ts-core/dist/utils/internal/logger.js';
-import { failure, recommendation, reference, upstream } from './fixtures.js';
+import { failure, recommendation, reference, success, upstream } from './fixtures.js';
 
 beforeEach(() => initCpicService());
 afterEach(() => {
@@ -48,6 +48,60 @@ it('locates unsupported middle map values without echoing caller keys or values'
   );
   expect(JSON.stringify(result.content)).toContain('geneResults entry 2 (phenotype)');
   expect(JSON.stringify(result)).not.toMatch(/PRIVATE_GENE_KEY|PRIVATE_GENETIC_VALUE/);
+});
+
+const nul = String.fromCharCode(0);
+const badKey = `PRIVATE_GENE${nul}KEY`;
+const badValue = `PRIVATE${nul}VALUE`;
+const normal = { kind: 'phenotype', value: 'Normal' } as const;
+it.each([
+  ['drug.name', { mode: 'drug', drugName: badValue }],
+  ['drug.drugid', { mode: 'drug', drugId: badValue }],
+  ['gene.symbol', { mode: 'results', geneSymbol: badKey, phenotype: 'Normal' }],
+  ['gene.symbol', { mode: 'drug', drugId: 'D1', geneSymbol: badKey, activityScore: 1 }],
+  ['genotype entry 2', { mode: 'genotype', genotype: { CYP2C19: '*1/*2', [badKey]: '*1/*1' } }],
+  ['genotype entry 2', { mode: 'genotype', genotype: { CYP2C19: '*1/*2', PRIVATE_G: badValue } }],
+  ['geneResults entry 2', { mode: 'results', geneResults: { CYP2C19: normal, [badKey]: normal } }],
+  [
+    'geneResults entry 2',
+    {
+      mode: 'results',
+      geneResults: { CYP2C19: normal, PRIVATE_G: { kind: 'phenotype', value: badValue } },
+    },
+  ],
+] as const)(
+  'rejects U+0000 in %s before fetching, without echoing or logging it',
+  async (location, input) => {
+    const { fetch } = upstream({});
+    const logs: unknown[] = [];
+    for (const level of ['debug', 'info', 'warning', 'error'] as const)
+      vi.spyOn(logger, level).mockImplementation((...entry: unknown[]) => void logs.push(entry));
+    const result = await failure(input, 'invalid_selector');
+    const said = JSON.stringify(result);
+    expect(said).toContain(location);
+    expect(said).toContain('contains U+0000. Remove it and retry.');
+    expect(said).not.toContain('PRIVATE');
+    expect(JSON.stringify(logs)).not.toContain('PRIVATE');
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it('never sends locally compared selectors that contain U+0000', async () => {
+  const { calls } = upstream({
+    recommendations: [recommendation()],
+    references: [reference('CYP2C19', 'Normal')],
+  });
+  for (const selector of [{ population: badValue }, { geneSymbol: badKey }])
+    expect(await success({ mode: 'drug', drugId: 'D1', ...selector })).toMatchObject({
+      status: 'exploratory',
+      items: [],
+    });
+  await failure(
+    { mode: 'results', geneSymbol: 'CYP2C19', phenotype: badValue },
+    'unsupported_gene_result',
+  );
+  expect(calls.length).toBeGreaterThan(0);
+  expect(calls.map((url) => url.href).join()).not.toMatch(/PRIVATE|%00/);
 });
 
 it.each(['unsupported value', 'incompatible kind'] as const)(

@@ -14,12 +14,14 @@ import {
   staticProvenanceSchema,
 } from '@/services/cpic/index.js';
 import { formatLossless, renderLossless } from '../shared/lossless-renderer.js';
+import { capText, clampLimit, limitField, overCapRule, pageLimits } from '../shared/page-limits.js';
 import {
+  appliedLimitSchema,
   cappedEnrichmentFields,
+  offsetSchema,
   optionalText,
   optionalTextSchema,
   pageSchema,
-  paginationFields,
 } from '../shared/schemas.js';
 
 const topicSchema = z
@@ -33,7 +35,6 @@ const fields = {
     100,
     'Exact gene symbol; required for phenotypes, optional for genes, omit for static topics.',
   ),
-  ...paginationFields,
 };
 const referenceSchema = z
   .object({
@@ -102,14 +103,12 @@ const staticRows = {
     },
     {
       value: 'allele and guideline paging',
-      meaning:
-        'limit defaults to 25. Positive safe integers above 100 clamp to 100 with a notice. Nonpositive, fractional or unsafe limits fail before fetching. Allele and guideline pages retain complete rows. Use either name for an exact allele name or nameContains for a case-insensitive literal fragment. Request definition locations with includeDefinitionVariants=true and population evidence with includePopulationFrequencies=true, independently or together. Follow page.nextOffset.',
+      meaning: `limit defaults to 25. One call returns at most ${capText(pageLimits.alleles)} alleles or ${capText(pageLimits.guidelines)} guideline rows. ${overCapRule} Nonpositive, fractional or unsafe limits fail before fetching. Allele and guideline pages retain complete rows. Use either name for an exact allele name or nameContains for a case-insensitive literal fragment. includeDefinitionVariants=true adds definition locations to each allele, plus definitionNotes and definitionChanges for the whole gene. Every page that has alleles returns both lists whole, or a notice names one that could not be retrieved. includePopulationFrequencies=true adds population evidence. Use either or both. Follow page.nextOffset.`,
       sourceUrl: apiUrl,
     },
     {
       value: 'pair, reference and recommendation paging',
-      meaning:
-        'Positive safe-integer limits clamp with notices to 100 for pairs and live references, 50 for recommendations, and independently 100 for incompleteLimit. Defaults remain 25, 25, 10 and 25 respectively. Nonpositive, fractional and unsafe limits fail before fetching. Static reference topics always return complete vocabulary at effective limit 100 and offset 0. Follow matched and incomplete continuation offsets independently.',
+      meaning: `One call returns at most ${capText(pageLimits.pairs)} pairs or live reference rows, ${capText(pageLimits.recommendations)} recommendations or alerts, and independently ${capText(pageLimits.incomplete)} incomplete diagnostics. ${overCapRule} Defaults are 25 pairs, 25 live reference rows, 10 recommendations or alerts and 25 incomplete diagnostics. Nonpositive, fractional and unsafe limits fail before fetching. Static reference topics always return complete vocabulary at effective limit 100 and offset 0. Follow matched and incomplete continuation offsets independently.`,
       sourceUrl: apiUrl,
     },
     {
@@ -138,7 +137,7 @@ export const pgxListReference = tool('pgx_list_reference', {
   description:
     'Inspect gene symbols, gene-specific source results, CPIC levels, ClinPGx testing labels, recommendation classifications and input formats. phenotypes requires geneSymbol and preserves distinct activity-score rows, frequencies and consultation text. Live genes/phenotypes support paging; static topics return their complete vocabulary without upstream requests. Use returned values in subsequent discovery, diplotype and recommendation calls.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object(fields),
+  input: z.object({ ...fields, limit: limitField(pageLimits.references), offset: offsetSchema }),
   output: z.object({
     items: z
       .array(
@@ -154,7 +153,7 @@ export const pgxListReference = tool('pgx_list_reference', {
   }),
   enrichment: {
     effectiveQuery: z
-      .object(fields)
+      .object({ ...fields, limit: appliedLimitSchema, offset: offsetSchema })
       .describe('Normalized topic, gene selector and effective paging.'),
     ...cappedEnrichmentFields,
   },
@@ -166,7 +165,7 @@ export const pgxListReference = tool('pgx_list_reference', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'phenotypes lacks a gene or a static topic receives a gene selector.',
+      when: 'phenotypes lacks a gene, a static topic receives a gene selector, or geneSymbol contains U+0000.',
       recovery:
         'Call pgx_list_reference with topic input_formats, then retry this tool with only the selectors required for the chosen mode.',
     },
@@ -213,10 +212,11 @@ export const pgxListReference = tool('pgx_list_reference', {
         'phenotypes requires geneSymbol; static topics do not accept a gene selector.',
       );
     if (input.topic === 'genes' || input.topic === 'phenotypes') {
+      const limit = clampLimit(pageLimits.references, input.limit, ctx);
       const query = {
         topic: input.topic,
         ...(geneSymbol ? { geneSymbol } : {}),
-        limit: Math.min(input.limit, 100),
+        limit: limit.applied,
         offset: input.offset,
       };
       const result = await getCpicService().workflow(ctx, (workflow) =>
@@ -225,7 +225,7 @@ export const pgxListReference = tool('pgx_list_reference', {
       ctx.enrich({
         effectiveQuery: query,
         notices: [
-          ...(input.limit > 100 ? ['Requested limit clamped to the 100-row cap.'] : []),
+          ...limit.notices,
           ...(result.items.length
             ? []
             : [
@@ -243,7 +243,7 @@ export const pgxListReference = tool('pgx_list_reference', {
     }
     const items = staticRows[input.topic];
     const provenance = staticProvenance(
-      input.topic === 'input_formats' ? '2026-12-13' : '2026-10-19',
+      input.topic === 'input_formats' ? '2026-12-15' : '2026-10-19',
     );
     const page = {
       limit: 100,

@@ -5,11 +5,11 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
+import { limitField, pageLimits } from '@/mcp-server/tools/shared/page-limits.js';
 import {
   atcIdSchema,
+  offsetSchema,
   optionalText,
-  paginationFields,
-  recommendationPaginationFields,
   rxnormIdSchema,
 } from '@/mcp-server/tools/shared/schemas.js';
 import { buildCpicUrl } from '@/services/cpic/query.js';
@@ -64,7 +64,7 @@ describe('shared input boundaries', () => {
       description: 'Source record identifier.',
     });
     expect(JSON.stringify(schema.properties?.version)).not.toContain('9007199254740991');
-    expect(z.toJSONSchema(paginationFields.limit)).toMatchObject({
+    expect(z.toJSONSchema(limitField(pageLimits.pairs))).toMatchObject({
       minimum: 1,
       maximum: Number.MAX_SAFE_INTEGER,
     });
@@ -87,21 +87,21 @@ describe('shared input boundaries', () => {
     expect(atcIdSchema.safeParse('B01AC041').success).toBe(false);
   });
   it('defaults list pages and accepts safe offsets without an invented ceiling', () => {
-    expect(paginationFields.limit.parse(undefined)).toBe(25);
-    expect(recommendationPaginationFields.limit.parse(undefined)).toBe(10);
-    expect(recommendationPaginationFields.limit.parse(51)).toBe(51);
-    expect(paginationFields.offset.parse(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(limitField(pageLimits.pairs).parse(undefined)).toBe(25);
+    expect(limitField(pageLimits.recommendations).parse(undefined)).toBe(10);
+    expect(limitField(pageLimits.recommendations).parse(401)).toBe(401);
+    expect(offsetSchema.parse(Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER);
   });
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN])(
     'rejects invalid caller limit %s at the shared schema seam',
     (limit) => {
-      expect(paginationFields.limit.safeParse(limit).success).toBe(false);
-      expect(recommendationPaginationFields.limit.safeParse(limit).success).toBe(false);
+      expect(limitField(pageLimits.pairs).safeParse(limit).success).toBe(false);
+      expect(limitField(pageLimits.recommendations).safeParse(limit).success).toBe(false);
     },
   );
   it.each([
     { limit: 0 },
-    { limit: 102 },
+    { limit: 1002 },
     { offset: -1 },
     { offset: Number.MAX_SAFE_INTEGER + 1 },
     { limit: 1.5 },

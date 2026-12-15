@@ -6,21 +6,25 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   AlleleSchema,
+  ChangeLogSchema,
   DefinitionVariantsSchema,
   emptyPageNotice,
+  FileNoteSchema,
   getCpicService,
   PopulationFrequencySchema,
   provenanceSchema,
   searchAlleles,
 } from '@/services/cpic/index.js';
 import { formatLossless, losslessEnrichmentTrailers } from '../shared/lossless-renderer.js';
+import { clampLimit, limitField, pageLimits } from '../shared/page-limits.js';
 import {
+  appliedLimitSchema,
   cappedEnrichmentFields,
   geneSymbolSchema,
+  offsetSchema,
   optionalText,
   optionalTextSchema,
   pageSchema,
-  paginationFields,
 } from '../shared/schemas.js';
 
 const effectiveQuerySchema = z
@@ -44,14 +48,15 @@ const effectiveQuerySchema = z
     includePopulationFrequencies: z
       .boolean()
       .describe('Whether complete population-frequency evidence was requested.'),
-    ...paginationFields,
+    limit: appliedLimitSchema,
+    offset: offsetSchema,
   })
   .describe('Effective allele selectors and page bounds.');
 /** Search source alleles with optional definition variants and population frequencies. */
 export const searchAllelesTool = tool('pgx_search_alleles', {
   title: 'Search alleles',
   description:
-    'Inspect CPIC allele function and evidence for geneSymbol. Use name for an exact match or nameContains for a case-insensitive literal fragment such as *2A in DPYD. Only name retries a matching gene-prefixed star allele without its prefix. Filter by exact clinicalFunctionalStatus in any casing. Request definition variants or population frequencies independently. Definitions describe source alleles and cannot interpret patient variants. Frequencies are fractions. Inferred frequencies are not observations and do not establish individual risk. Discover genes with pgx_list_reference and continue with page.nextOffset.',
+    'Inspect CPIC allele function and evidence for geneSymbol. Use name for an exact match or nameContains for a case-insensitive literal fragment such as *2A in DPYD. Only name retries a matching gene-prefixed star allele without its prefix. Filter by exact clinicalFunctionalStatus in any casing. Request definition variants or population frequencies independently. Definition variants come with the gene’s complete CPIC definition notes and change history, which can qualify a variant, for example as a proxy for another. Definitions describe source alleles and cannot interpret patient variants. Frequencies are fractions. Inferred frequencies are not observations and do not establish individual risk. Discover genes with pgx_list_reference and continue with page.nextOffset.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     geneSymbol: geneSymbolSchema,
@@ -70,12 +75,15 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     includeDefinitionVariants: z
       .boolean()
       .default(false)
-      .describe('Include CPIC definition variants with available rsIDs and sequence locations.'),
+      .describe(
+        'Include CPIC definition variants with available rsIDs and sequence locations, plus the gene’s definition notes and change history.',
+      ),
     includePopulationFrequencies: z
       .boolean()
       .default(false)
       .describe('Join complete population-frequency evidence for the returned alleles.'),
-    ...paginationFields,
+    limit: limitField(pageLimits.alleles),
+    offset: offsetSchema,
   }),
   output: z.object({
     items: z
@@ -91,6 +99,18 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
         }).describe('Source allele with optional definition variants and population frequencies.'),
       )
       .describe('Complete source alleles, embedded definitions and requested evidence.'),
+    definitionNotes: z
+      .array(FileNoteSchema)
+      .optional()
+      .describe(
+        'Every CPIC allele-definition note for the whole gene, in source order. An entry need not apply to any allele on this page. Returned when definition variants are requested and the page has alleles; empty when CPIC has none. A notice reports when they could not be retrieved.',
+      ),
+    definitionChanges: z
+      .array(ChangeLogSchema)
+      .optional()
+      .describe(
+        'Every CPIC allele-definition change for the whole gene, newest date first. An entry need not apply to any allele on this page. Returned when definition variants are requested and the page has alleles; empty when CPIC has none. A notice reports when they could not be retrieved.',
+      ),
     page: pageSchema,
     provenance: provenanceSchema,
   }),
@@ -100,7 +120,7 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'geneSymbol is blank or both name and nameContains are set.',
+      when: 'geneSymbol is blank, both name and nameContains are set, or a text selector contains U+0000.',
       recovery:
         'Supply a nonblank geneSymbol and at most one of name or nameContains. See pgx_list_reference topic input_formats.',
     },
@@ -147,6 +167,7 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
     if (name !== undefined && nameContains !== undefined)
       throw ctx.fail('invalid_selector', 'Choose either name or nameContains.');
     const clinicalFunctionalStatus = optionalText(input.clinicalFunctionalStatus);
+    const limit = clampLimit(pageLimits.alleles, input.limit, ctx);
     const effectiveQuery = {
       geneSymbol,
       ...(name !== undefined && { name }),
@@ -154,7 +175,7 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
       ...(clinicalFunctionalStatus !== undefined && { clinicalFunctionalStatus }),
       includeDefinitionVariants: input.includeDefinitionVariants,
       includePopulationFrequencies: input.includePopulationFrequencies,
-      limit: Math.min(input.limit, 100),
+      limit: limit.applied,
       offset: input.offset,
     };
     return getCpicService().workflow(ctx, async (workflow) => {
@@ -171,12 +192,15 @@ export const searchAllelesTool = tool('pgx_search_alleles', {
               `No alleles matched. Call pgx_list_reference with topic genes to check gene coverage${suppliedFilters.length ? `, or remove the supplied ${suppliedFilters.join(' and ')} filter${suppliedFilters.length > 1 ? 's' : ''} in pgx_search_alleles` : ''}.`,
             ),
           ];
+      if (input.includeDefinitionVariants && result.items.length) {
+        if (!('definitionNotes' in result))
+          notices.push('CPIC definition notes could not be retrieved during this call.');
+        if (!('definitionChanges' in result))
+          notices.push('CPIC definition changes could not be retrieved during this call.');
+      }
       ctx.enrich({
         effectiveQuery,
-        notices: [
-          ...notices,
-          ...(input.limit > 100 ? ['Requested limit clamped to the 100-row cap.'] : []),
-        ],
+        notices: [...notices, ...limit.notices],
         truncated: result.page.nextOffset !== null,
         shown: result.page.returned,
         cap: effectiveQuery.limit,

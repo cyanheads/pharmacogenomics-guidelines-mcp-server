@@ -2,6 +2,7 @@
  * @fileoverview Discovery contracts through real schemas, HTTP workflows and CommonMark output.
  * @module tests/unit/discovery/discovery-contract.test
  */
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { Parser } from 'commonmark';
@@ -11,6 +12,7 @@ import { pgxGetGuideline } from '@/mcp-server/tools/definitions/pgx-get-guidelin
 import { pgxListReference } from '@/mcp-server/tools/definitions/pgx-list-reference.tool.js';
 import { pgxSearchPairs } from '@/mcp-server/tools/definitions/pgx-search-pairs.tool.js';
 import { initCpicService } from '@/services/cpic/cpic-service.js';
+import { stall } from '../stall.js';
 
 type Result = Awaited<ReturnType<typeof runToolContract>>;
 function twin(result: Result) {
@@ -86,36 +88,44 @@ const pair = {
   future: { clinicalText },
 };
 
-function joinedGuidelineSource() {
-  const secondGuideline = { ...guideline, id: 2, url: 'https://example.org/g2' };
-  const secondDrug = { ...drug, drugid: 'D2', guidelineid: null };
-  const rows = new Map<string, Record<string, unknown>[]>([
-    ['guideline', [guideline, secondGuideline]],
-    ['drug', [drug, secondDrug]],
-    [
-      'pair_view',
-      [
-        pair,
-        { ...pair, pairid: 2, guidelineurl: secondGuideline.url },
-        { ...pair, pairid: 3, drugid: secondDrug.drugid, guidelineurl: secondGuideline.url },
-        { ...pair, pairid: 4, drugid: secondDrug.drugid, guidelineurl: secondGuideline.url },
-        { ...pair, pairid: 5, guidelineurl: null },
-        { ...pair, pairid: 6, guidelineurl: 'https://example.org/unmatched' },
-      ],
-    ],
-  ]);
-  const requests = network((url) => {
-    const selected = rows.get(url.pathname.slice('/v1/'.length))!.filter((row) =>
+/** Filter and page the source tables a guideline lookup joins. */
+function guidelineTables(tables: {
+  drug: Record<string, unknown>[];
+  guideline: Record<string, unknown>[];
+  pair_view: Record<string, unknown>[];
+}) {
+  return network((url) => {
+    const endpoint = url.pathname.slice('/v1/'.length);
+    if (!Object.hasOwn(tables, endpoint)) throw new Error(`Unexpected source endpoint ${endpoint}`);
+    const selected = tables[endpoint as keyof typeof tables].filter((row) =>
       [...url.searchParams].every(([key, value]) => {
         if (value.startsWith('eq.')) return String(row[key]) === value.slice(3);
         if (value.startsWith('in.('))
           return JSON.parse(`[${value.slice(4, -1)}]`).includes(row[key]);
+        if (value.startsWith('cs.{'))
+          return (row[key] as string[]).includes(JSON.parse(value.slice(4, -1)));
         return true;
       }),
     );
     const offset = Number(url.searchParams.get('offset'));
     const limit = Number(url.searchParams.get('limit'));
     return source(selected.slice(offset, offset + limit), selected.length, offset);
+  });
+}
+function joinedGuidelineSource() {
+  const secondGuideline = { ...guideline, id: 2, url: 'https://example.org/g2' };
+  const secondDrug = { ...drug, drugid: 'D2', guidelineid: null };
+  const requests = guidelineTables({
+    guideline: [guideline, secondGuideline],
+    drug: [drug, secondDrug],
+    pair_view: [
+      pair,
+      { ...pair, pairid: 2, guidelineurl: secondGuideline.url },
+      { ...pair, pairid: 3, drugid: secondDrug.drugid, guidelineurl: secondGuideline.url },
+      { ...pair, pairid: 4, drugid: secondDrug.drugid, guidelineurl: secondGuideline.url },
+      { ...pair, pairid: 5, guidelineurl: null },
+      { ...pair, pairid: 6, guidelineurl: 'https://example.org/unmatched' },
+    ],
   });
   return { requests, secondDrug, secondGuideline };
 }
@@ -284,6 +294,118 @@ describe('pgx_search_pairs', () => {
       error: { code: JsonRpcErrorCode.SerializationError },
     });
   });
+  it('requests no drugs for a page whose pairs name none', async () => {
+    const requests = guidelineTables({
+      drug: [drug],
+      guideline: [],
+      pair_view: [1, 2].map((pairid) => ({ pairid, drugid: null, cpiclevel: 'C' })),
+    });
+    const output = twin(await runToolContract(pgxSearchPairs, {}));
+    expect(output.items).toMatchObject([
+      { pairid: 1, drug: null },
+      { pairid: 2, drug: null },
+    ]);
+    expect(requests.map((url) => url.pathname)).toEqual(['/v1/pair_view']);
+  });
+
+  /** The drug IDs each request to `endpoint` filtered on. */
+  const idLists = (requests: URL[], endpoint: string) =>
+    requests.flatMap((url): string[][] => {
+      const list = url.searchParams.get('drugid');
+      return url.pathname === `/v1/${endpoint}` && list?.startsWith('in.')
+        ? [JSON.parse(`[${list.slice(4, -1)}]`)]
+        : [];
+    });
+  const classDrugs = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ ...drug, drugid: `D${i}`, atcid: ['N06AB04'] }));
+
+  it.each([
+    { count: 100, lists: [100] },
+    { count: 101, lists: [100, 1] },
+    { count: 230, lists: [100, 100, 30] },
+  ])('joins $count drugs to one page in lists of at most 100 IDs', async ({ count, lists }) => {
+    const drugs = classDrugs(count);
+    const pairs = [null, ...drugs, null, ...drugs].map((record, pairid) => ({
+      pairid,
+      drugid: record?.drugid ?? null,
+      cpiclevel: 'C',
+    }));
+    const requests = guidelineTables({ drug: drugs, guideline: [], pair_view: pairs });
+    const output = twin(await runToolContract(pgxSearchPairs, { limit: pairs.length }));
+    expect(output.items).toEqual(
+      pairs.map((row) => ({ ...row, drug: drugs.find((d) => d.drugid === row.drugid) ?? null })),
+    );
+    expect(output).toMatchObject({
+      cap: pairs.length,
+      truncated: false,
+      page: { returned: pairs.length, total: pairs.length, nextOffset: null },
+    });
+    expect(idLists(requests, 'drug').map((ids) => ids.length)).toEqual(lists);
+    expect(requests).toHaveLength(1 + lists.length);
+  });
+  it('fails closed when the second list of drugs is missing one', async () => {
+    const drugs = classDrugs(150);
+    guidelineTables({
+      drug: drugs.filter(({ drugid }) => drugid !== 'D120'),
+      guideline: [],
+      pair_view: drugs.map(({ drugid }, pairid) => ({ pairid, drugid, cpiclevel: 'C' })),
+    });
+    const result = await runToolContract(pgxSearchPairs, { limit: 150 });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.SerializationError,
+        message: 'CPIC pair refers to a missing drug record.',
+      },
+    });
+  });
+  it.each([
+    { count: 100, lists: [100] },
+    { count: 101, lists: [100, 1] },
+    { count: 230, lists: [100, 100, 30] },
+  ])('pages the pairs of an ATC class of $count drugs in pair order', async ({ count, lists }) => {
+    const drugs = classDrugs(count);
+    // Pair order runs against drug order, so the last list holds the first pairs.
+    const pairs = drugs.map((_, pairid) => ({
+      pairid,
+      drugid: `D${count - 1 - pairid}`,
+      genesymbol: pairid % 10 === 9 ? 'OTHER' : 'G',
+      cpiclevel: 'C',
+      version: 5,
+    }));
+    const expected = pairs.filter(({ genesymbol }) => genesymbol === 'G');
+    const tables = { drug: drugs, guideline: [], pair_view: pairs };
+    const requests = guidelineTables(tables);
+    const query = { atcId: 'N06', geneSymbol: 'g', limit: 40 };
+    const output = twin(await runToolContract(pgxSearchPairs, { ...query, offset: 5 }));
+    expect(output.items).toMatchObject(
+      expected.slice(5, 45).map((row) => ({ ...row, drug: { drugid: row.drugid } })),
+    );
+    expect(output.page).toEqual({
+      limit: 40,
+      offset: 5,
+      returned: 40,
+      total: expected.length,
+      nextOffset: 45,
+    });
+    expect(idLists(requests, 'pair_view').map((ids) => ids.length)).toEqual(lists);
+    const { requestUrls, rowVersions } = output.provenance as {
+      requestUrls: string[];
+      rowVersions: { path: string; requestIndex: number; version: number }[];
+    };
+    const first = rowVersions.find(({ path }) => path === '/items/0');
+    expect(first?.version).toBe(5);
+    expect(requestUrls[first?.requestIndex ?? -1]).toContain('/v1/pair_view?');
+
+    guidelineTables(tables);
+    expect(twin(await runToolContract(pgxSearchPairs, { ...query, offset: 999 }))).toMatchObject({
+      items: [],
+      page: { returned: 0, total: expected.length, nextOffset: null },
+      notices: [
+        `Offset 999 is past the last row (total ${expected.length}); retry with a smaller offset.`,
+        expect.stringContaining('Retired pairs are excluded'),
+      ],
+    });
+  });
 });
 
 describe('pgx_get_guideline', () => {
@@ -405,6 +527,92 @@ describe('pgx_get_guideline', () => {
       page: { total: 2, returned: 1, nextOffset: null },
     });
     expect(requests.filter((url) => url.pathname.endsWith('/drug'))).toHaveLength(2);
+  });
+  describe('retired pairs', () => {
+    const active = { ...guideline, id: 1, genes: ['G'], url: 'https://example.org/active' };
+    const mixed = { ...guideline, id: 2, genes: ['H'], url: 'https://example.org/mixed' };
+    const retired = { ...guideline, id: 3, genes: ['R'], url: 'https://example.org/retired' };
+    const link = (pairid: number, record: { url: string }, level: object, drugid = 'D1') => {
+      const { cpiclevel: _level, ...rest } = pair;
+      return { ...rest, pairid, drugid, guidelineurl: record.url, ...level };
+    };
+    // The last mixed pair sits on the second page of the pair scan.
+    const mixedPairs = [
+      ...Array.from({ length: 100 }, (_, i) => link(100 + i, mixed, { cpiclevel: 'A' })),
+      link(200, mixed, { cpiclevel: 'Retired' }, 'D2'),
+      link(201, mixed, { cpiclevel: 'Retired' }, 'D2'),
+    ];
+    function tables() {
+      return guidelineTables({
+        guideline: [active, mixed, retired],
+        drug: [
+          { ...drug, guidelineid: 1 },
+          { ...drug, drugid: 'D2', guidelineid: null },
+          { ...drug, drugid: 'D3', guidelineid: 3 },
+        ],
+        pair_view: [
+          link(1, active, { cpiclevel: 'A' }),
+          link(2, active, { cpiclevel: null }),
+          link(3, active, {}),
+          link(4, retired, { cpiclevel: 'Retired' }, 'D2'),
+          link(5, { url: 'https://example.org/unmatched' }, { cpiclevel: 'Retired' }),
+          { ...pair, pairid: 6, guidelineurl: null, cpiclevel: 'Retired' },
+          ...mixedPairs,
+        ],
+      });
+    }
+    const descriptors = {
+      active: { record: active, drugCount: 1, pairCount: 3 },
+      mixed: { record: mixed, drugCount: 2, pairCount: 102, retiredPairCount: 2 },
+      retired: { record: retired, drugCount: 2, pairCount: 1, retiredPairCount: 1 },
+    };
+    it.each([
+      [{ by: 'id', guidelineId: 1 }, ['active']],
+      [{ by: 'id', guidelineId: 2 }, ['mixed']],
+      [{ by: 'id', guidelineId: 2, view: 'drugs' }, ['mixed']],
+      [{ by: 'id', guidelineId: 2, view: 'pairs' }, ['mixed']],
+      [{ by: 'gene', geneSymbol: 'R' }, ['retired']],
+      [{ by: 'drug', drugId: 'D2' }, ['mixed', 'retired']],
+      [{ by: 'drug', drugId: 'D3' }, ['retired']],
+    ] as const)(
+      'counts every retired pair linked to the guidelines of %j',
+      async (input, names) => {
+        tables();
+        expect(twin(await runToolContract(pgxGetGuideline, input)).guidelines).toStrictEqual(
+          names.map((name) => descriptors[name]),
+        );
+      },
+    );
+    it('keeps the pairs view in source order and reads only the guideline’s own relations', async () => {
+      const requests = tables();
+      const output = twin(
+        await runToolContract(pgxGetGuideline, {
+          by: 'id',
+          guidelineId: 2,
+          view: 'pairs',
+          limit: 100,
+          offset: 3,
+        }),
+      );
+      expect(output.pairs).toEqual(mixedPairs.slice(3));
+      expect(requests.map((url) => url.pathname).sort()).toEqual([
+        '/v1/drug',
+        '/v1/drug',
+        '/v1/guideline',
+        '/v1/pair_view',
+        '/v1/pair_view',
+      ]);
+    });
+    it('describes the count as linked pairs, omitted when none is retired', () => {
+      const schema = z.toJSONSchema(pgxGetGuideline.output) as any;
+      const descriptor = schema.properties.guidelines.items;
+      expect(descriptor.properties.retiredPairCount).toMatchObject({
+        type: 'integer',
+        description:
+          'Number of linked pairs CPIC marks Retired, counted within pairCount. Omitted when no linked pair is Retired.',
+      });
+      expect(descriptor.required).toEqual(['record', 'drugCount', 'pairCount']);
+    });
   });
   it('pages direct guideline drugs without changing the descriptor or provenance', async () => {
     const drugs = [drug, { ...drug, drugid: 'D2' }];
@@ -563,10 +771,10 @@ describe('pgx_list_reference', () => {
           topic,
           geneSymbol: ' ',
           offset: 999,
-          limit: 101,
+          limit: 1001,
         }),
       );
-      const verificationDate = topic === 'input_formats' ? '2026-12-13' : '2026-10-19';
+      const verificationDate = topic === 'input_formats' ? '2026-12-15' : '2026-10-19';
       expect(output).toMatchObject({
         page: { offset: 0, limit: 100, nextOffset: null },
         provenance: { verificationDate, requestUrls: [] },
@@ -647,7 +855,7 @@ describe.each([
         await runToolContract(tool, {
           ...input,
           offset,
-          limit: 101,
+          limit: 1001,
           geneSymbol: ' ',
           ...(tool.name === 'pgx_search_pairs'
             ? { drugName: '', drugId: '', rxnormId: '', atcId: '' }
@@ -657,27 +865,29 @@ describe.each([
     ).toMatchObject({
       items: [],
       shown: 0,
-      cap: 100,
+      cap: 1000,
       truncated: false,
-      page: { offset, total: offset ? 3 : 0, nextOffset: null, limit: 100 },
-      effectiveQuery: { limit: 100 },
+      page: { offset, total: offset ? 3 : 0, nextOffset: null, limit: 1000 },
+      effectiveQuery: { limit: 1000 },
     });
   });
-  it('returns all 100 rows and a valid nextOffset without a source count', async () => {
-    const rows = Array.from({ length: 101 }, (_, i) =>
+  it('returns all 1,000 rows and a valid nextOffset without a source count', async () => {
+    const rows = Array.from({ length: 1001 }, (_, i) =>
       tool.name === 'pgx_search_pairs' ? { pairid: i, drugid: null } : { symbol: `G${i}` },
     );
     network(() => Response.json(rows));
-    const output = twin(await runToolContract(tool, { ...input, limit: 101 }));
+    const output = twin(await runToolContract(tool, { ...input, limit: 1001 }));
     expect(output).toMatchObject({
-      shown: 100,
-      cap: 100,
+      shown: 1000,
+      cap: 1000,
       truncated: true,
-      page: { total: null, returned: 100, nextOffset: 100 },
-      effectiveQuery: { limit: 100 },
-      notices: expect.arrayContaining(['Requested limit clamped to the 100-row cap.']),
+      page: { total: null, returned: 1000, nextOffset: 1000 },
+      effectiveQuery: { limit: 1000 },
+      notices: expect.arrayContaining([
+        'Requested limit 1001 was reduced to 1000, the most this tool returns per call.',
+      ]),
     });
-    expect(output.items).toHaveLength(100);
+    expect(output.items).toHaveLength(1000);
   });
 });
 
@@ -721,6 +931,56 @@ describe.each([
     const result = await runToolContract(tool, { ...input, limit: 0 });
     expect(result.isError).toBe(true);
     expect(requests).toEqual([]);
+  });
+});
+
+describe('selectors containing U+0000', () => {
+  const nul = String.fromCharCode(0);
+  const bad = `PRIVATE${nul}TEXT`;
+  it.each([
+    { tool: pgxSearchPairs, source: 'pair_view.genesymbol', input: { geneSymbol: bad } },
+    { tool: pgxSearchPairs, source: 'pair_view.drugname', input: { drugName: `${nul}PRIVATE` } },
+    { tool: pgxSearchPairs, source: 'drug.drugid', input: { drugId: bad } },
+    {
+      tool: pgxSearchPairs,
+      source: 'pair_view.drugname',
+      input: { rxnormId: '32968', drugName: bad },
+    },
+    { tool: pgxGetGuideline, source: 'guideline.genes', input: { by: 'gene', geneSymbol: bad } },
+    { tool: pgxGetGuideline, source: 'drug.name', input: { by: 'drug', drugName: bad } },
+    { tool: pgxGetGuideline, source: 'drug.drugid', input: { by: 'drug', drugId: bad } },
+    { tool: pgxListReference, source: 'gene.symbol', input: { topic: 'genes', geneSymbol: bad } },
+    {
+      tool: pgxListReference,
+      source: 'gene_result.genesymbol',
+      input: { topic: 'phenotypes', geneSymbol: bad },
+    },
+  ] as const)('$tool.name rejects $source before fetching', async ({ tool, source, input }) => {
+    const requests = network(() => {
+      throw new Error('Unexpected source request');
+    });
+    const result = await runToolContract(tool as typeof pgxSearchPairs, input as object);
+    const entry = tool.errors?.find((error) => error.reason === 'invalid_selector');
+    expect(entry?.recovery).toEqual(expect.any(String));
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: `The ${source} selector contains U+0000. Remove it and retry.`,
+        data: { reason: 'invalid_selector', recovery: { hint: entry?.recovery } },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain(`The ${source} selector contains U+0000.`);
+    expect(JSON.stringify(result.content)).toContain(entry?.recovery);
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    expect(requests).toEqual([]);
+  });
+  it('gives pgx_search_pairs a recovery that names no mode', () => {
+    const entry = pgxSearchPairs.errors?.find((error) => error.reason === 'invalid_selector');
+    expect(entry).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      thrownBy: 'service',
+      recovery: 'Remove U+0000 from the selector named in the error, then retry pgx_search_pairs.',
+    });
   });
 });
 
@@ -814,14 +1074,7 @@ describe('discovery source failure boundaries', () => {
   });
   it('bounds stalled HTTP attempts without starting related lookups', async () => {
     vi.useFakeTimers();
-    const fetch = vi.fn(
-      (_url: string, options: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          options.signal?.addEventListener('abort', () => reject(options.signal?.reason), {
-            once: true,
-          });
-        }),
-    );
+    const fetch = vi.fn((url: string, init: RequestInit) => stall(url, init));
     vi.stubGlobal('fetch', fetch);
     const pending = runToolContract(pgxGetGuideline, { by: 'id', guidelineId: 1 });
     await vi.runAllTimersAsync();
@@ -896,5 +1149,11 @@ describe('discovery source failure boundaries', () => {
       'includeDefinitionVariants',
     ])
       expect(JSON.stringify(output.items)).toContain(name);
+    const paging = (output.items as { value: string; meaning: string }[]).find(
+      ({ value }) => value === 'allele and guideline paging',
+    );
+    expect(paging?.meaning).toContain(
+      'includeDefinitionVariants=true adds definition locations to each allele, plus definitionNotes and definitionChanges for the whole gene. Every page that has alleles returns both lists whole, or a notice names one that could not be retrieved. includePopulationFrequencies=true adds population evidence. Use either or both.',
+    );
   });
 });

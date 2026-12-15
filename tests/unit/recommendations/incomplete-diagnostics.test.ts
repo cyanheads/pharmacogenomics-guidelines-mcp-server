@@ -121,7 +121,7 @@ it('batches alert names, keeps unknown and absent IDs, and withholds all alert t
     drugs: [base.drug, { ...base.drug, drugid: 'D2', name: 'another name' }],
   });
   const input = { view: 'test_alerts', mode: 'results', geneResults: supplied } as const;
-  const result = await success({ ...input, incompleteLimit: 101 });
+  const result = await success({ ...input, incompleteLimit: 2001 });
   expect(result).toMatchObject({
     status: 'incomplete',
     alerts: [],
@@ -136,7 +136,7 @@ it('batches alert names, keeps unknown and absent IDs, and withholds all alert t
       { drugId: 'D2', drugName: 'another name' },
       { drugId: 'unknown', rowCount: 1 },
     ],
-    incompletePage: { limit: 100, total: 4 },
+    incompletePage: { limit: 2000, total: 4 },
   });
   expect(JSON.stringify(result)).not.toContain('WITHHELD ALERT');
   expect(result.incompleteAlerts).not.toContainEqual(

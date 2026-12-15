@@ -3,10 +3,9 @@
  * @module services/cpic/evidence
  */
 import type { CpicWorkflow } from './cpic-service.js';
+import { findByBatches } from './discovery.js';
 import type { CpicFilter } from './query.js';
-import type { Diplotype, PopulationFrequency } from './records.js';
-
-const frequencyScanCap = 2000;
+import type { Diplotype } from './records.js';
 
 /** Resolve only source-supported notation; keep every matching source row. */
 export async function resolveDiplotype(
@@ -90,6 +89,22 @@ export interface AlleleSearch {
   offset: number;
 }
 
+/** Every allele-definition entry CPIC keeps for a gene, or `undefined` when it cannot be read. */
+function definitionEntries<E extends 'file_note' | 'change_log'>(
+  workflow: CpicWorkflow,
+  endpoint: E,
+  geneSymbol: string,
+) {
+  return workflow.optional((side) =>
+    side.scan(endpoint, {
+      filters: [
+        { column: 'entityid', operator: 'eq', value: geneSymbol },
+        { column: 'type', operator: 'eq', value: 'ALLELE_DEFINITION' },
+      ],
+    }),
+  );
+}
+
 /** Page source alleles with independent definition and population evidence. */
 export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch) {
   const filters: CpicFilter[] = [{ column: 'genesymbol', operator: 'eq', value: input.geneSymbol }];
@@ -135,21 +150,25 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
   const { items, page } = result;
   if (!items.length || (!input.includePopulationFrequencies && !input.includeDefinitionVariants))
     return { effectiveName, items, page, provenance: workflow.provenance() };
-  let frequenciesByName: Map<string, PopulationFrequency[]> | undefined;
-  if (input.includePopulationFrequencies) {
-    const names = [...new Set(items.map((row) => row.name))];
-    const frequencies = await workflow.scan(
-      'population_frequency_view',
-      {
-        filters: [
-          { column: 'genesymbol', operator: 'eq', value: input.geneSymbol },
-          { column: 'name', operator: 'in', value: names },
-        ],
-      },
-      frequencyScanCap,
-    );
-    frequenciesByName = Map.groupBy(frequencies, (frequency) => frequency.name);
-  }
+  const [frequencies, definitionNotes, definitionChanges] = await Promise.all([
+    input.includePopulationFrequencies
+      ? findByBatches(
+          workflow,
+          'population_frequency_view',
+          'name',
+          [...new Set(items.map((row) => row.name))],
+          100,
+          { filters: [{ column: 'genesymbol', operator: 'eq', value: input.geneSymbol }] },
+        )
+      : undefined,
+    input.includeDefinitionVariants
+      ? definitionEntries(workflow, 'file_note', input.geneSymbol)
+      : undefined,
+    input.includeDefinitionVariants
+      ? definitionEntries(workflow, 'change_log', input.geneSymbol)
+      : undefined,
+  ]);
+  const frequenciesByName = frequencies && Map.groupBy(frequencies, (frequency) => frequency.name);
   const joined = items.map((row) => {
     // Move the embed in place so the definition and child versions retain their request origin.
     const definitionVariants = row.allele_definition?.allele_location_value;
@@ -163,5 +182,12 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
       ...(frequenciesByName && { populationFrequencies: populationFrequencies ?? [] }),
     });
   });
-  return { effectiveName, items: joined, page, provenance: workflow.provenance() };
+  return {
+    effectiveName,
+    items: joined,
+    ...(definitionNotes && { definitionNotes }),
+    ...(definitionChanges && { definitionChanges }),
+    page,
+    provenance: workflow.provenance(),
+  };
 }

@@ -3,14 +3,28 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
-import { initCpicService } from '@/services/cpic/cpic-service.js';
-import { diplotype, failure, recommendation, reference, success, upstream } from './fixtures.js';
+import { CpicService, initCpicService } from '@/services/cpic/cpic-service.js';
+import { getRecommendations } from '@/services/cpic/recommendations.js';
+import { stall } from '../stall.js';
+import {
+  diplotype,
+  failure,
+  intercept,
+  recommendation,
+  reference,
+  success,
+  thrown,
+  upstream,
+} from './fixtures.js';
 
 beforeEach(() => initCpicService());
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 function alert(id = 1, keys: Record<string, string> = { CYP2C19: 'Poor' }) {
   return {
@@ -229,12 +243,12 @@ it('pages first, second, last and past-end alerts and keeps population/cap notic
       truncated: next !== null,
     });
   }
-  expect(await success({ ...query, limit: 999, incompleteLimit: 999 })).toMatchObject({
-    page: { limit: 50, returned: 50 },
-    incompletePage: { limit: 100 },
+  expect(await success({ ...query, limit: 999, incompleteLimit: 9999 })).toMatchObject({
+    page: { limit: 400, returned: 51 },
+    incompletePage: { limit: 2000 },
     notices: expect.arrayContaining([
-      expect.stringContaining('50-row cap'),
-      expect.stringContaining('100-row cap'),
+      'Requested limit 999 was reduced to 400, the most this tool returns per call.',
+      'Requested incompleteLimit 9999 was reduced to 2000, the most this tool returns per call.',
     ]),
   });
   expect(await success({ ...query, population: 'absent' })).toMatchObject({
@@ -564,3 +578,259 @@ it('fails closed when a source trigger gene is missing from the alert lookup key
     error: { code: JsonRpcErrorCode.SerializationError },
   });
 });
+
+const panel = {
+  mode: 'results',
+  view: 'test_alerts',
+  geneResults: { CYP2C19: { kind: 'phenotype', value: 'Poor' } },
+} as const;
+const isNameLookup = (url: URL) =>
+  url.pathname === '/v1/drug' && url.searchParams.get('drugid')?.startsWith('in.(') === true;
+/** Five matches and one withheld alert: known, shared, unlisted and absent drug IDs. */
+function crossDrug() {
+  const rows = [
+    alert(1),
+    { ...alert(2), drugid: 'D2' },
+    { ...alert(3), drugid: 'unlisted' },
+    { ...alert(4), drugid: null },
+    alert(5),
+  ];
+  const withheld = { ...alert(6, { CYP2C19: 'Poor', TPMT: 'Normal' }), drugid: 'D3' };
+  const source = upstream({
+    alerts: [...rows, withheld],
+    references: [reference('CYP2C19', 'Poor')],
+    diplotypes: [diplotype('CYP2C19', '*2/*2', 'Poor')],
+    drugs: [
+      { drugid: 'D1', name: 'first drug', version: 41 },
+      { drugid: 'D2', name: 'Second Drug' },
+      { drugid: 'D3', name: 'third drug' },
+    ],
+  });
+  return { rows, ...source };
+}
+/** 50 alerts on the first page and 180 withheld, each for a drug of its own. */
+function manyDrugs() {
+  const ids = Array.from({ length: 230 }, (_, i) => `M${i}`);
+  return upstream({
+    alerts: ids.map((drugid, i) => ({
+      ...alert(i + 1, i < 50 ? { CYP2C19: 'Poor' } : { CYP2C19: 'Poor', TPMT: 'Normal' }),
+      drugid,
+    })),
+    references: [reference('CYP2C19', 'Poor')],
+    drugs: ids.map((drugid) => ({ drugid, name: `name ${drugid}` })),
+  });
+}
+
+it.each([
+  { mode: 'drug' },
+  { mode: 'drug', geneSymbol: 'CYP2C19' },
+  { mode: 'drug', geneSymbol: 'CYP2C19', phenotype: 'Poor' },
+  { mode: 'results', geneSymbol: 'CYP2C19', phenotype: 'Poor' },
+  { mode: 'genotype', genotype: { CYP2C19: '*2/*2' } },
+] as const)('names the alerts of one drug from its resolved record: %j', async (input) => {
+  const row = alert();
+  const { calls } = upstream({
+    alerts: [row],
+    references: [reference('CYP2C19', 'Poor')],
+    diplotypes: [diplotype('CYP2C19', '*2/*2', 'Poor')],
+  });
+  const result = await success({ ...input, view: 'test_alerts', drugName: 'EXAMPLE' });
+  expect(result.alerts).toEqual([{ ...row, drugName: 'example' }]);
+  expect(calls.filter((url) => url.pathname === '/v1/drug')).toHaveLength(1);
+  const { requestUrls, rowVersions } = result.provenance as {
+    requestUrls: string[];
+    rowVersions: { path: string; requestIndex: number; version: number }[];
+  };
+  const version = rowVersions.find(({ path }) => path === '/alerts/0');
+  expect(version).toMatchObject({ version: 3 });
+  expect(requestUrls[version?.requestIndex ?? -1]).toContain('/v1/test_alert?');
+});
+
+it.each([
+  panel,
+  { mode: 'genotype', view: 'test_alerts', genotype: { CYP2C19: '*2/*2' } },
+] as const)(
+  'names cross-drug alerts and withheld alerts from one lookup after the alerts: $mode',
+  async (input) => {
+    const { rows, calls } = crossDrug();
+    const result = await success(input);
+    expect(result).toMatchObject({
+      status: 'matched',
+      page: { total: 5 },
+      incompleteAlerts: [{ testAlertId: 6, drugId: 'D3', drugName: 'third drug' }],
+      incompleteDrugs: [{ drugId: 'D3', drugName: 'third drug', rowCount: 1 }],
+    });
+    expect(result.alerts).toEqual([
+      { ...rows[0], drugName: 'first drug' },
+      { ...rows[1], drugName: 'Second Drug' },
+      rows[2],
+      rows[3],
+      { ...rows[4], drugName: 'first drug' },
+    ]);
+    expect(JSON.stringify(result.notices)).not.toContain('names could not be retrieved');
+    expect(calls.at(-1)?.searchParams.get('drugid')).toBe('in.("D1","D2","unlisted","D3")');
+    expect(calls.filter((url) => url.pathname === '/v1/drug')).toHaveLength(1);
+    expect(
+      (result.provenance as { rowVersions: { path: string; version: number }[] }).rowVersions
+        .filter(({ path }) => path.startsWith('/alerts/'))
+        .map(({ path, version }) => [path, version]),
+    ).toEqual([0, 1, 2, 3, 4].map((index) => [`/alerts/${index}`, 3]));
+
+    calls.length = 0;
+    expect(await success({ ...input, limit: 1, offset: 1 })).toMatchObject({
+      alerts: [{ id: 2, drugName: 'Second Drug' }],
+    });
+    expect(calls.at(-1)?.searchParams.get('drugid')).toBe('in.("D2","D3")');
+  },
+);
+
+it('requests no names without a visible or withheld alert, or in the recommendations view', async () => {
+  const row = { ...recommendation(1, { CYP2C19: 'Poor' }), drugid: 'D1' };
+  const { calls } = upstream({
+    alerts: [alert(), { ...alert(2), drugid: null }],
+    recommendations: [row, recommendation(2, { CYP2C19: 'Poor', TPMT: 'Normal' })],
+    references: [reference('CYP2C19', 'Poor'), reference('CYP2C19', 'Normal')],
+  });
+  expect(await success({ ...panel, offset: 2 })).toMatchObject({ alerts: [], page: { total: 2 } });
+  expect(await success({ ...panel, offset: 1 })).toMatchObject({ alerts: [{ drugid: null }] });
+  expect(
+    await success({ ...panel, geneResults: { CYP2C19: { kind: 'phenotype', value: 'Normal' } } }),
+  ).toMatchObject({ status: 'no_match', alerts: [] });
+  const recommendations = await success({ ...panel, view: 'recommendations' });
+  expect(recommendations.items).toEqual([row]);
+  expect(recommendations).toMatchObject({ incompleteMatches: [{ drugName: 'example' }] });
+  expect(calls.filter((url) => url.pathname === '/v1/drug')).toEqual([]);
+});
+
+it.each([
+  { failure: 'an upstream error', respond: async () => Response.json({}, { status: 503 }) },
+  { failure: 'a malformed body', respond: async () => new Response('{bad') },
+  { failure: 'request timeouts', respond: stall },
+  { failure: 'the workflow deadline', respond: stall, pace: 9_900 },
+])('loses only the drug names to $failure', async ({ respond, pace }) => {
+  vi.useFakeTimers();
+  const { rows, calls, fetch } = crossDrug();
+  if (pace !== undefined) {
+    const serve = fetch.getMockImplementation()!;
+    let stalled = false;
+    // One stalled attempt and three slow answers leave the names less than their own time limit.
+    fetch.mockImplementation(async (input, init) => {
+      if (!stalled) {
+        stalled = true;
+        return stall(input, init ?? {});
+      }
+      await new Promise((resolve) => setTimeout(resolve, pace));
+      return serve(input, init);
+    });
+  }
+  intercept({ calls, fetch }, isNameLookup, respond);
+  const started = Date.now();
+  const pending = success(panel).then((result) => ({ result, elapsed: Date.now() - started }));
+  await vi.runAllTimersAsync();
+  const { result, elapsed } = await pending;
+  if (pace !== undefined) expect(elapsed).toBe(45_000);
+  expect(calls.filter(isNameLookup).length).toBeGreaterThan(0);
+  expect(result).toMatchObject({
+    status: 'matched',
+    page: { total: 5, returned: 5 },
+    incompletePage: { total: 1, returned: 1 },
+    notices: [
+      'Test alerts require additional gene results. Supply results for the listed missingGenes or missingAlleles; omitted results are never assumed normal, negative or No Result.',
+      'CPIC drug names could not be retrieved for 4 of 4 drug IDs in this result. Those records keep their drug IDs without drugName. Repeat the call to look the names up again.',
+    ],
+  });
+  expect(result.alerts).toEqual(rows);
+  expect(result.incompleteAlerts).toEqual([
+    { testAlertId: 6, drugId: 'D3', missingGenes: ['TPMT'] },
+  ]);
+  expect(result.incompleteDrugs).toEqual([{ drugId: 'D3', missingGenes: ['TPMT'], rowCount: 1 }]);
+});
+
+it('looks names up in lists of at most 100 IDs and keeps the names of every list that answers', async () => {
+  vi.useFakeTimers();
+  const query = { ...panel, limit: 50, incompleteLimit: 100 };
+  const lists = (calls: URL[]) =>
+    calls
+      .filter(isNameLookup)
+      .map((url) => JSON.parse(`[${url.searchParams.get('drugid')?.slice(4, -1)}]`) as string[]);
+  const healthy = manyDrugs();
+  const complete = await success(query);
+  expect(lists(healthy.calls).map((list) => list.length)).toEqual([100, 100, 30]);
+  expect(new Set(lists(healthy.calls).flat()).size).toBe(230);
+  expect(complete.incompleteDrugs).toHaveLength(180);
+  expect(complete.incompleteDrugs).toEqual(
+    Array.from({ length: 180 }, (_, i) =>
+      expect.objectContaining({ drugId: `M${i + 50}`, drugName: `name M${i + 50}` }),
+    ),
+  );
+
+  const partial = manyDrugs();
+  intercept(
+    partial,
+    (url) => isNameLookup(url) && url.searchParams.get('drugid')!.includes('"M100"'),
+    async () => Response.json({}, { status: 503 }),
+  );
+  const pending = success(query);
+  await vi.runAllTimersAsync();
+  const result = await pending;
+  expect(result.alerts).toEqual(complete.alerts);
+  expect(
+    (result.incompleteDrugs as { drugId: string; drugName?: string }[])
+      .filter(({ drugName }) => drugName === undefined)
+      .map(({ drugId }) => drugId),
+  ).toEqual(Array.from({ length: 100 }, (_, i) => `M${i + 100}`));
+  expect(result).toMatchObject({
+    page: { total: 50 },
+    incompletePage: { total: 180 },
+    notices: [
+      expect.stringContaining('Test alerts require additional gene results.'),
+      'CPIC drug names could not be retrieved for 100 of 230 drug IDs in this result. Those records keep their drug IDs without drugName. Repeat the call to look the names up again.',
+    ],
+  });
+});
+
+it.each([
+  { spare: 0, named: 0, notice: '230 of 230' },
+  { spare: 1, named: 50, notice: '130 of 230' },
+])(
+  'spends only the attempts the alerts left on names: $spare remaining',
+  async ({ spare, named, notice }) => {
+    const { calls } = manyDrugs();
+    const result = await new CpicService().workflow(createMockContext(), async (workflow) => {
+      // The gene, its results and three alert pages take five of the 100 attempts.
+      for (let used = 0; used < 95 - spare; used++) await workflow.page('guideline');
+      return getRecommendations(workflow, {
+        ...panel,
+        limit: 50,
+        offset: 0,
+        incompleteLimit: 100,
+        incompleteOffset: 0,
+      });
+    });
+    expect(calls).toHaveLength(100);
+    expect(result).toMatchObject({ page: { total: 50 }, incompletePage: { total: 180 } });
+    expect(result.notices.at(-1)).toContain(`could not be retrieved for ${notice} drug IDs`);
+    expect('alerts' in result && result.alerts.filter((row) => row.drugName)).toHaveLength(named);
+  },
+);
+
+it.each(['request', 'retry wait'] as const)(
+  'fails the call when the caller cancels during a name lookup %s',
+  async (stage) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const reason = new Error('caller left');
+    const source = manyDrugs();
+    intercept(source, isNameLookup, (url, init) => {
+      setTimeout(() => controller.abort(reason), 100);
+      return stage === 'request'
+        ? stall(url, init)
+        : Promise.resolve(Response.json({}, { status: 503 }));
+    });
+    const pending = thrown({ ...panel, limit: 50 }, controller.signal);
+    await vi.runAllTimersAsync();
+    expect(await pending).toBe(reason);
+    // Two lists may run at once, so the third is still queued when the caller leaves mid-request.
+    expect(source.calls.filter(isNameLookup)).toHaveLength(stage === 'request' ? 2 : 3);
+  },
+);

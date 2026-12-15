@@ -16,13 +16,15 @@ import {
   provenanceSchema,
 } from '@/services/cpic/index.js';
 import { formatLossless, losslessEnrichmentTrailers } from '../shared/lossless-renderer.js';
+import { clampLimit, limitField, pageLimits } from '../shared/page-limits.js';
 import {
+  appliedLimitSchema,
   cappedEnrichmentFields,
   drugIdSchema,
+  offsetSchema,
   optionalText,
   optionalTextSchema,
   pageSchema,
-  paginationFields,
 } from '../shared/schemas.js';
 
 const fields = {
@@ -56,9 +58,9 @@ const fields = {
 export const pgxGetGuideline = tool('pgx_get_guideline', {
   title: 'Get guideline coverage',
   description:
-    'Retrieve guideline coverage by source ID, exact gene symbol or exact drug name/ID. Default summary pages complete guideline records with publications and exact drugCount/pairCount. view=drugs or pairs requires by=id and pages only that related collection, retaining its guideline descriptor. Ambiguous drug names page candidates for retry with drugId. Follow page.nextOffset for the selected collection. Missing coverage is found=false. Consult linked guidelines before clinical use.',
+    'Retrieve guideline coverage by source ID, exact gene symbol or exact drug name/ID. Default summary pages complete guideline records with publications and exact drugCount/pairCount, plus retiredPairCount when CPIC marks any linked pair Retired. view=drugs or pairs requires by=id and pages only that related collection, retaining its guideline descriptor. Ambiguous drug names page candidates for retry with drugId. Follow page.nextOffset for the selected collection. Missing coverage is found=false. Consult linked guidelines before clinical use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({ ...fields, ...paginationFields }),
+  input: z.object({ ...fields, limit: limitField(pageLimits.guidelines), offset: offsetSchema }),
   output: z.object({
     view: z.enum(['summary', 'drugs', 'pairs']).describe('Selected guideline view.'),
     page: pageSchema,
@@ -75,6 +77,14 @@ export const pgxGetGuideline = tool('pgx_get_guideline', {
               .int()
               .min(0)
               .describe('Exact number of pairs linked by guideline URL.'),
+            retiredPairCount: z
+              .number()
+              .int()
+              .min(1)
+              .optional()
+              .describe(
+                'Number of linked pairs CPIC marks Retired, counted within pairCount. Omitted when no linked pair is Retired.',
+              ),
           })
           .describe('Complete guideline record with exact related-record counts.'),
       )
@@ -96,7 +106,7 @@ export const pgxGetGuideline = tool('pgx_get_guideline', {
   }),
   enrichment: {
     effectiveQuery: z
-      .object({ ...fields, ...paginationFields })
+      .object({ ...fields, limit: appliedLimitSchema, offset: offsetSchema })
       .describe('Normalized guideline selectors and effective page bounds.'),
     ...cappedEnrichmentFields,
   },
@@ -105,7 +115,7 @@ export const pgxGetGuideline = tool('pgx_get_guideline', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Selectors are missing, conflicting or mixed across modes.',
+      when: 'Selectors are missing, conflicting or mixed across modes, or one contains U+0000.',
       recovery:
         'Call pgx_list_reference with topic input_formats, then retry this tool with only the selectors required for the chosen mode.',
     },
@@ -184,25 +194,22 @@ export const pgxGetGuideline = tool('pgx_get_guideline', {
         'invalid_selector',
         'Related drugs or pairs views require by=id and guidelineId.',
       );
-    const limit = Math.min(input.limit, 100);
-    const effectiveQuery = { ...selector, view: input.view, limit, offset: input.offset };
+    const limit = clampLimit(pageLimits.guidelines, input.limit, ctx);
+    const paging = { view: input.view, limit: limit.applied, offset: input.offset };
+    const effectiveQuery = { ...selector, ...paging };
     return getCpicService().workflow(ctx, async (workflow) => {
-      const result = await getGuideline(workflow, selector, {
-        view: input.view,
-        limit,
-        offset: input.offset,
-      });
+      const result = await getGuideline(workflow, selector, paging);
       const pastEnd = emptyPageNotice(result.page, '');
       ctx.enrich({
         effectiveQuery,
         notices: [
           ...(result.found ? [] : [result.guidance]),
           ...(pastEnd ? [pastEnd] : []),
-          ...(input.limit > 100 ? ['Requested limit clamped to the 100-row cap.'] : []),
+          ...limit.notices,
         ],
         truncated: result.page.nextOffset !== null,
         shown: result.page.returned,
-        cap: limit,
+        cap: limit.applied,
       });
       return { ...result, view: input.view, clinicalCaveat } as const;
     });

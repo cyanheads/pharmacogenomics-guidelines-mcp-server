@@ -4,6 +4,7 @@
  */
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { Parser } from 'commonmark';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
 import { initCpicService } from '@/services/cpic/cpic-service.js';
@@ -220,14 +221,43 @@ describe('explicit recommendation matches', () => {
       shown: 0,
     });
   });
-  it('never selects the first exact-name drug candidate', async () => {
-    upstream({
-      drugs: [
-        { drugid: 'A', name: 'example' },
-        { drugid: 'B', name: 'EXAMPLE' },
-      ],
+  const candidates = [
+    { drugid: 'X:a_1*', name: 'example', atcid: ['N02'], flowchart: null, version: 2 },
+    { drugid: 'X:b_1*', name: 'EXAMPLE' },
+  ];
+  it.each(
+    (['recommendations', 'test_alerts'] as const).flatMap((view) => [
+      { view, mode: 'drug' as const },
+      { view, mode: 'genotype' as const, genotype: { PRIVATEGENE: 'PRIVATEVALUE' } },
+      { view, mode: 'results' as const, geneSymbol: 'PRIVATEGENE', phenotype: 'PRIVATEVALUE' },
+    ]),
+  )('returns every exact-name drug candidate instead of choosing one: %j', async (input) => {
+    const { calls } = upstream({ drugs: [...candidates, { drugid: 'C', name: 'example two' }] });
+    const result = await failure({ ...input, drugName: 'example' }, 'ambiguous_drug');
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: `The exact drug name identifies multiple source drugs. Candidates: ${JSON.stringify(candidates)}.`,
+      },
     });
-    await failure({ mode: 'drug', drugName: 'example' }, 'ambiguous_drug');
+    expect(result.structuredContent).toHaveProperty('error.data.candidates', candidates);
+    expect(calls.map((url) => url.pathname)).toEqual(['/v1/drug']);
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+
+    let prose = '';
+    const code: string[] = [];
+    const markdown = result.content.flatMap((block) => (block.type === 'text' ? block.text : []));
+    const walker = new Parser().parse(markdown.join('\n')).walker();
+    for (let event = walker.next(); event; event = walker.next()) {
+      if (event.node.type === 'code') code.push(event.node.literal ?? '');
+      if (event.entering) prose += event.node.literal ?? '';
+    }
+    expect(code).toEqual(['X:a_1*', 'X:b_1*']);
+    expect(JSON.parse(prose.slice(prose.indexOf('['), prose.lastIndexOf(']') + 1))).toEqual(
+      candidates,
+    );
+    expect(prose).toContain(
+      'Retry pgx_get_recommendations with one candidate drugid as drugId, and omit drugName.',
+    );
   });
 });
 

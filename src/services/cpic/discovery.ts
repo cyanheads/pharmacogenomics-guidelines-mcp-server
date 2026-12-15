@@ -4,8 +4,8 @@
  */
 import { serializationError } from '@cyanheads/mcp-ts-core/errors';
 import type { CpicPageInfo, CpicWorkflow } from './cpic-service.js';
-import type { CpicFilter } from './query.js';
-import type { CpicRecord, Drug } from './records.js';
+import { type CpicFilter, rejectNul } from './query.js';
+import type { CpicRecord, Drug, Pair } from './records.js';
 
 /** Exact name or ID selector, reusable by recommendation workflows. */
 export interface DrugSelector {
@@ -35,9 +35,32 @@ export type PairSearch = {
   rxnormId?: string | undefined;
   usedForRecommendation?: string | undefined;
 } & ({ atcId: string; atcMatch: 'exact' | 'prefix' } | { atcId?: never; atcMatch?: never });
-/** Search a pair page, then enrich all returned drug IDs in one bounded batch. */
+/** Page the matching pairs, narrowed to the given drugs when an identifier selected any. */
+async function pagePairs(
+  workflow: CpicWorkflow,
+  filters: CpicFilter[],
+  drugIds: string[] | undefined,
+  { limit, offset }: { limit: number; offset: number },
+): Promise<{ items: Pair[]; page: CpicPageInfo }> {
+  if (drugIds === undefined) return workflow.page('pair_view', { filters, limit, offset });
+  if (drugIds.length <= 100)
+    return workflow.page('pair_view', {
+      filters: [...filters, { column: 'drugid', operator: 'in', value: drugIds }],
+      limit,
+      offset,
+    });
+  // CPIC cannot page across several lists of IDs, so read every matching pair and page them here.
+  const pairs = await findByBatches(workflow, 'pair_view', 'drugid', drugIds, 100, { filters });
+  return relatedPage(
+    pairs.sort((a, b) => a.pairid - b.pairid),
+    { limit, offset },
+  );
+}
+
+/** Search a pair page, then join the drug record of every pair that names one. */
 export async function searchPairs(workflow: CpicWorkflow, input: PairSearch) {
   const filters: CpicFilter[] = [];
+  let drugIds: string[] | undefined;
   for (const [key, column] of [
     ['geneSymbol', 'genesymbol'],
     ['cpicLevel', 'cpiclevel'],
@@ -54,6 +77,9 @@ export async function searchPairs(workflow: CpicWorkflow, input: PairSearch) {
   if (!input.includeRetired && input.cpicLevel !== 'Retired')
     filters.push({ column: 'cpiclevel', operator: 'neq', value: 'Retired' });
   if (input.drugId !== undefined || input.rxnormId !== undefined || input.atcId !== undefined) {
+    // The identifier lookup sends its own request and can end the search, so check the text first.
+    rejectNul('pair_view', 'genesymbol', input.geneSymbol);
+    rejectNul('pair_view', 'drugname', input.drugName);
     const drugFilters: CpicFilter[] = [];
     if (input.drugId !== undefined)
       drugFilters.push({ column: 'drugid', operator: 'eq', value: input.drugId });
@@ -81,21 +107,11 @@ export async function searchPairs(workflow: CpicWorkflow, input: PairSearch) {
         page: { limit: input.limit, offset: input.offset, returned: 0, total: 0, nextOffset: null },
         provenance: workflow.provenance(),
       };
-    filters.push({ column: 'drugid', operator: 'in', value: drugs.map((d) => d.drugid) });
+    drugIds = drugs.map((d) => d.drugid);
   }
-  const result = await workflow.page('pair_view', {
-    filters,
-    limit: input.limit,
-    offset: input.offset,
-  });
+  const result = await pagePairs(workflow, filters, drugIds, input);
   const ids = [...new Set(result.items.flatMap((p) => (p.drugid ? [p.drugid] : [])))];
-  const drugs = ids.length
-    ? await workflow.scan(
-        'drug',
-        { filters: [{ column: 'drugid', operator: 'in', value: ids }] },
-        500,
-      )
-    : [];
+  const drugs = await findByBatches(workflow, 'drug', 'drugid', ids, 100);
   const byId = new Map(drugs.map((d) => [d.drugid, d]));
   const items = result.items.map((pair) => {
     const drug = pair.drugid ? byId.get(pair.drugid) : undefined;
@@ -112,7 +128,15 @@ export type GuidelineSelector =
   | { by: 'gene'; geneSymbol: string }
   | ({ by: 'drug' } & DrugSelector);
 
-/** The no-table diagnostic only needs plain guidelines. Discovery embeds their citations. */
+/** Pairs whose source level is exactly Retired. */
+export function countRetired(pairs: readonly Pair[]): number {
+  return pairs.filter((pair) => pair.cpiclevel === 'Retired').length;
+}
+
+/**
+ * Every guideline a drug links to, with the drug's own pairs. The no-table diagnostic only needs
+ * plain guidelines. Discovery embeds their citations.
+ */
 export async function findDrugGuidelines(
   workflow: CpicWorkflow,
   drug: Drug,
@@ -136,30 +160,43 @@ export async function findDrugGuidelines(
     ...new Set(pairs.flatMap((pair) => (pair.guidelineurl ? [pair.guidelineurl] : []))),
   ];
   const linked = await findByBatches(workflow, 'guideline', 'url', urls, 25, options);
-  return [...new Map([...direct, ...linked].map((record) => [record.id, record])).values()].sort(
-    (a, b) => a.id - b.id,
+  const guidelines = [
+    ...new Map([...direct, ...linked].map((record) => [record.id, record])).values(),
+  ].sort((a, b) => a.id - b.id);
+  return { guidelines, pairs };
+}
+
+/** Split values into lists of at most `size`, in order. */
+export function toLists<T>(values: readonly T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(values.length / size) }, (_, index) =>
+    values.slice(index * size, (index + 1) * size),
   );
 }
 
-/** Keep source in-list request targets short while retaining every match. */
-async function findByBatches<E extends 'drug' | 'guideline' | 'pair_view'>(
+/**
+ * Find every row whose column holds one of the values, sending at most `batchSize` values per
+ * request because CPIC fails on a long URL. Each list has its own scan bound, and the first list
+ * to fail fails them all. Rows follow the order of the lists, not the endpoint's own order.
+ */
+export async function findByBatches<
+  E extends 'drug' | 'guideline' | 'pair_view' | 'population_frequency_view',
+>(
   workflow: CpicWorkflow,
   endpoint: E,
   column: string,
   values: readonly (string | number)[],
   batchSize: number,
-  options: { projection?: 'publications' } = {},
-) {
-  const rows = [];
-  for (let offset = 0; offset < values.length; offset += batchSize) {
-    rows.push(
-      ...(await workflow.scan(endpoint, {
+  options: { filters?: readonly CpicFilter[]; projection?: 'publications' } = {},
+): Promise<CpicRecord<E>[]> {
+  const found = await Promise.all(
+    toLists(values, batchSize).map((value) =>
+      workflow.scan(endpoint, {
         ...options,
-        filters: [{ column, operator: 'in', value: values.slice(offset, offset + batchSize) }],
-      })),
-    );
-  }
-  return rows;
+        filters: [...(options.filters ?? []), { column, operator: 'in', value }],
+      }),
+    ),
+  );
+  return found.flat();
 }
 
 function relatedPage<T>(rows: T[], { limit, offset }: { limit: number; offset: number }) {
@@ -238,10 +275,8 @@ export async function getGuideline(
         provenance: workflow.provenance(),
       };
     }
-    source = relatedPage(
-      await findDrugGuidelines(workflow, drug, { projection: 'publications' }),
-      paging,
-    );
+    const coverage = await findDrugGuidelines(workflow, drug, { projection: 'publications' });
+    source = relatedPage(coverage.guidelines, paging);
   } else {
     source = await workflow.page('guideline', {
       projection: 'publications',
@@ -265,11 +300,13 @@ export async function getGuideline(
       // Preserve the workflow's object identities for both guideline and publication versions.
       const { publications } = record;
       delete record.publications;
+      const retiredPairCount = countRetired(pairs);
       return {
         record,
         ...(publications !== undefined && { publications }),
         drugCount: drugs.length,
         pairCount: pairs.length,
+        ...(retiredPairCount > 0 && { retiredPairCount }),
       };
     }),
     ...(drugs && { drugs: drugs.items }),

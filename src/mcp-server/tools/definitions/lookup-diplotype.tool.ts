@@ -52,9 +52,9 @@ export const lookupDiplotypeTool = tool('pgx_lookup_diplotype', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A required selector is blank after normalization.',
+      when: 'A required selector is blank after normalization or contains U+0000.',
       recovery:
-        'Call pgx_list_reference with topic input_formats, then retry this tool with only the selectors required for the chosen mode.',
+        'Supply a nonblank geneSymbol and diplotype without U+0000. See pgx_list_reference topic input_formats.',
     },
     {
       reason: 'query_too_broad',

@@ -2,7 +2,7 @@
  * @fileoverview Synthetic CPIC recommendation records and strict HTTP boundary fixtures.
  * @module tests/unit/recommendations/fixtures
  */
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { Parser } from 'commonmark';
 import { expect, vi } from 'vitest';
 import { getRecommendationsTool } from '@/mcp-server/tools/definitions/get-recommendations.tool.js';
@@ -97,7 +97,7 @@ export interface Dataset {
 /** Emulate only the upstream endpoint, filtering and paging source-shaped rows. */
 export function upstream(data: Dataset) {
   const calls: URL[] = [];
-  const fetch = vi.fn(async (input: string) => {
+  const fetch = vi.fn(async (input: string, _init?: RequestInit): Promise<Response> => {
     const url = new URL(input);
     calls.push(url);
     expect(url.origin).toBe('https://api.cpicpgx.org');
@@ -196,6 +196,20 @@ export function upstream(data: Dataset) {
   vi.stubGlobal('fetch', fetch);
   return { calls, fetch };
 }
+/** Answer the requests `matches` selects with `respond`; the source fake still serves the rest. */
+export function intercept(
+  { calls, fetch }: ReturnType<typeof upstream>,
+  matches: (url: URL) => boolean,
+  respond: (url: URL, init: RequestInit) => Promise<Response>,
+) {
+  const serve = fetch.getMockImplementation()!;
+  fetch.mockImplementation(async (input, init) => {
+    const url = new URL(input);
+    if (!matches(url)) return serve(input, init);
+    calls.push(url);
+    return respond(url, init ?? {});
+  });
+}
 /** Execute real schemas, matching, formatting and enrichment; compare complete text twins. */
 export async function success(
   input: Parameters<typeof runToolContract<typeof getRecommendationsTool>>[1],
@@ -223,6 +237,21 @@ export async function success(
     expect(prose).toContain(`${key}: ${value}`);
   expect(links).toContain('https://www.clinpgx.org/');
   return structured;
+}
+/** Run the handler under the caller's signal and return its own error, before the framework reclassifies it. */
+export async function thrown(
+  input: Parameters<typeof runToolContract<typeof getRecommendationsTool>>[1],
+  signal: AbortSignal,
+): Promise<unknown> {
+  try {
+    await getRecommendationsTool.handler(
+      getRecommendationsTool.input.parse(input),
+      createMockContext({ signal, errors: getRecommendationsTool.errors }),
+    );
+  } catch (error) {
+    return error;
+  }
+  throw new Error('The handler returned instead of failing.');
 }
 /** Verify a declared reason and exact recovery on both consumption paths. */
 export async function failure(
