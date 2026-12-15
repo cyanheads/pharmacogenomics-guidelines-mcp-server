@@ -48,6 +48,8 @@ export const endpointColumns = {
   ],
   allele: ['id', 'genesymbol', 'name', 'clinicalfunctionalstatus'],
   population_frequency_view: ['genesymbol', 'name'],
+  file_note: ['entityid', 'type'],
+  change_log: ['entityid', 'type'],
   'rpc/recommendation_lookup': ['recommendationid'],
 } as const satisfies Record<CpicEndpoint, readonly string[]>;
 const orders: Record<CpicEndpoint, string> = {
@@ -61,6 +63,9 @@ const orders: Record<CpicEndpoint, string> = {
   test_alert: 'id.asc',
   allele: 'id.asc',
   population_frequency_view: 'genesymbol.asc,name.asc,population_group.asc',
+  file_note: 'ordinal.asc',
+  // Change-log rows have no ID. Date and note together are unique within a gene and type.
+  change_log: 'date.desc,note.asc',
   'rpc/recommendation_lookup': 'recommendationid.asc',
 };
 /** Safe literal operations; never a caller-supplied PostgREST expression. */
@@ -91,6 +96,32 @@ export interface CpicQuery {
   limit?: number;
   offset?: number;
   projection?: keyof typeof projections;
+}
+
+/** Most rows one page holds. Its request asks for one more, to see whether another page follows. */
+export const maxPageRows = 1000;
+
+const nul = String.fromCharCode(0);
+/** Whether any string in a selector contains U+0000, including list elements and map keys. */
+export function containsNul(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes(nul);
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Object.entries(value).some(([key, nested]) => containsNul(key) || containsNul(nested))
+  );
+}
+/**
+ * Refuse U+0000 in a raw operand. CPIC compares most filters only up to that character, so a
+ * shortened selector can match another record. JSON operands escape it before URL encoding, which
+ * hides it in the finished URL.
+ */
+export function rejectNul(endpoint: CpicEndpoint, column: string, value: unknown): void {
+  if (containsNul(value))
+    throw validationError(
+      `The ${endpoint}.${column} selector contains U+0000. Remove it and retry.`,
+      { reason: 'invalid_selector', retryable: false },
+    );
 }
 
 /** Quote a PostgREST list/array element, escaping quotation and backslash. */
@@ -126,7 +157,7 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
   if (
     !Number.isSafeInteger(limit) ||
     limit < 1 ||
-    limit > 101 ||
+    limit > maxPageRows + 1 ||
     !Number.isSafeInteger(offset) ||
     offset < 0
   ) {
@@ -165,10 +196,13 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
         retryable: false,
       });
     }
+    if (filter.operator !== 'isNotNull') rejectNul(endpoint, filter.column, filter.value);
     url.searchParams.append(filter.column, expression(filter));
   }
   if (query.alertPhenotype) {
     const { gene, phenotype, scores } = query.alertPhenotype;
+    rejectNul(endpoint, 'phenotype', [gene, phenotype]);
+    rejectNul(endpoint, 'activityscore', scores);
     // PostgREST parses OR operands before JSON, so quote the entire object as one literal.
     const operand = (value: string) => quoteLiteral(JSON.stringify({ [gene]: value }));
     const alternatives = [
@@ -184,6 +218,7 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
         retryable: false,
       });
     }
+    rejectNul(endpoint, 'diplotypelookup', query.diplotypeLookup);
     url.searchParams.set('diplotypelookup', JSON.stringify(query.diplotypeLookup));
   }
   return url.href;

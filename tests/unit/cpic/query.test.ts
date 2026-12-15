@@ -2,10 +2,12 @@
  * @fileoverview CPIC query semantics at the real workflow HTTP seam.
  * @module tests/unit/cpic/query.test
  */
+import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CpicService } from '@/services/cpic/cpic-service.js';
-import { buildCpicUrl } from '@/services/cpic/query.js';
+import { buildCpicUrl, type CpicQuery } from '@/services/cpic/query.js';
+import type { CpicEndpoint } from '@/services/cpic/records.js';
 
 afterEach(() => vi.unstubAllGlobals());
 it.each([
@@ -76,6 +78,89 @@ it.each([
       data: expect.objectContaining({ reason: 'invalid_selector', retryable: false }),
     }),
   );
+});
+
+describe('U+0000 in a filter operand', () => {
+  const nul = String.fromCharCode(0);
+  const bad = `PRIVATE_HEAD${nul}PRIVATE_TAIL`;
+  it.each<[string, CpicEndpoint, CpicQuery]>([
+    ['drug.drugid', 'drug', { filters: [{ column: 'drugid', operator: 'eq', value: bad }] }],
+    ['drug.name', 'drug', { filters: [{ column: 'name', operator: 'neq', value: bad }] }],
+    ['drug.name', 'drug', { filters: [{ column: 'name', operator: 'iexact', value: bad }] }],
+    [
+      'pair_view.drugname',
+      'pair_view',
+      {
+        filters: [
+          { column: 'genesymbol', operator: 'eq', value: 'CYP2C19' },
+          { column: 'drugname', operator: 'substring', value: nul },
+        ],
+      },
+    ],
+    ['drug.drugid', 'drug', { filters: [{ column: 'drugid', operator: 'in', value: ['a', bad] }] }],
+    [
+      'guideline.genes',
+      'guideline',
+      { filters: [{ column: 'genes', operator: 'contains', value: ['G', bad] }] },
+    ],
+    [
+      'recommendation.lookupkey',
+      'recommendation',
+      { filters: [{ column: 'lookupkey', operator: 'contains', value: { G: bad } }] },
+    ],
+    [
+      'recommendation.lookupkey',
+      'recommendation',
+      { filters: [{ column: 'lookupkey', operator: 'contains', value: { [bad]: 'Normal' } }] },
+    ],
+    [
+      'test_alert.phenotype',
+      'test_alert',
+      { alertPhenotype: { gene: bad, phenotype: 'Poor', scores: [] } },
+    ],
+    [
+      'test_alert.phenotype',
+      'test_alert',
+      { alertPhenotype: { gene: 'G', phenotype: bad, scores: [] } },
+    ],
+    [
+      'test_alert.activityscore',
+      'test_alert',
+      { alertPhenotype: { gene: 'G', phenotype: 'Poor', scores: ['0', bad] } },
+    ],
+    [
+      'rpc/recommendation_lookup.diplotypelookup',
+      'rpc/recommendation_lookup',
+      { diplotypeLookup: { [bad]: { '*1': 2 } } },
+    ],
+    [
+      'rpc/recommendation_lookup.diplotypelookup',
+      'rpc/recommendation_lookup',
+      { diplotypeLookup: { G: { '*1': 1, [bad]: 1 } } },
+    ],
+  ])('names %s without the submitted text', (source, endpoint, query) => {
+    let thrown: unknown;
+    try {
+      buildCpicUrl(endpoint, query);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: `The ${source} selector contains U+0000. Remove it and retry.`,
+      data: { reason: 'invalid_selector', retryable: false },
+    });
+    expect(JSON.stringify((thrown as McpError).data)).not.toContain('PRIVATE');
+  });
+  it.each([
+    ['another control character', `a${String.fromCharCode(1)}b`],
+    ['the character written out as text', `a${String.fromCharCode(92)}u0000b`],
+    ['a percent escape written as text', 'a%00b'],
+    ['the replacement character', `a${String.fromCharCode(0xfffd)}b`],
+  ])('still sends %s literally', (_case, value) => {
+    const url = buildCpicUrl('drug', { filters: [{ column: 'name', operator: 'eq', value }] });
+    expect(new URL(url).searchParams.get('name')).toBe(`eq.${value}`);
+  });
 });
 
 describe('CPIC scalar query semantics', () => {

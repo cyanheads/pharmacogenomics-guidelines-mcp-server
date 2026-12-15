@@ -164,15 +164,21 @@ export const GeneResultSchema = z
     frequency: frequencies,
   })
   .describe('Source gene result and activity score.');
+const slotOrder =
+  'CPIC fixes slot order by function combination, so it can differ from the allele order in diplotype or in the request. For one allele’s own assignment, call pgx_search_alleles with its exact name.';
 /** Exact diplotype rows, including HLA and non-star source notation. */
 export const DiplotypeSchema = z
   .looseObject({
     genesymbol: symbol,
     diplotype: z.string().describe('Exact source diplotype or allele-status notation.'),
-    function1: text,
-    function2: text,
-    activityvalue1: text.describe('Source activity assignment for allele slot 1.'),
-    activityvalue2: text.describe('Source activity assignment for allele slot 2.'),
+    function1: text.describe(`Source function in slot 1; nullable or absent. ${slotOrder}`),
+    function2: text.describe(`Source function in slot 2; nullable or absent. ${slotOrder}`),
+    activityvalue1: text.describe(
+      `Source activity value in slot 1, for the same allele as function1; nullable or absent. ${slotOrder}`,
+    ),
+    activityvalue2: text.describe(
+      `Source activity value in slot 2, for the same allele as function2; nullable or absent. ${slotOrder}`,
+    ),
     totalactivityscore: text.describe(
       'Source total diplotype activity-score string; never inferred from missing slots.',
     ),
@@ -345,6 +351,36 @@ export const PopulationFrequencySchema = z
     freq_min: fraction,
   })
   .describe('Source population-frequency measurements.');
+const noteEntity = text.describe(
+  'Source entity the entry is about, such as a gene symbol; nullable or absent.',
+);
+/** Ordered source notes about one kind of CPIC information. */
+export const FileNoteSchema = z
+  .looseObject({
+    type: z.string().describe('Source information type the note is about.'),
+    entityid: noteEntity,
+    note: z.string().describe('Complete source note text.'),
+    ordinal: z
+      .number()
+      .int()
+      .meta({ minimum: undefined, maximum: undefined })
+      .describe('Source position among the notes of this type and entity.'),
+    version: integer,
+  })
+  .describe('Source note.');
+/** Dated source descriptions of changes to one kind of CPIC information. */
+export const ChangeLogSchema = z
+  .looseObject({
+    date: z.string().describe('Source date of the change, as YYYY-MM-DD.'),
+    type: z.string().describe('Source information type that changed.'),
+    entityid: noteEntity,
+    note: z.string().describe('Complete source description of the change.'),
+    version: integer,
+    deployedrelease: text.describe(
+      'CPIC release that deployed the change; nullable or absent when not recorded.',
+    ),
+  })
+  .describe('Source change-log entry.');
 /** Validated CPIC records by fixed endpoint. */
 export const recordSchemas = {
   pair_view: PairSchema,
@@ -363,6 +399,8 @@ export const recordSchemas = {
       .optional(),
   }),
   population_frequency_view: PopulationFrequencySchema,
+  file_note: FileNoteSchema,
+  change_log: ChangeLogSchema,
   'rpc/recommendation_lookup': RecommendationLookupSchema,
 } as const;
 /** Supported fixed API endpoints. */

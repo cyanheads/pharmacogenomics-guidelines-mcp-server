@@ -15,10 +15,17 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer, httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
-import { buildCpicUrl, type CpicQuery } from './query.js';
+import { buildCpicUrl, type CpicQuery, maxPageRows } from './query.js';
 import { type CpicEndpoint, type CpicRecord, recordSchemas } from './records.js';
 
 const pacer = createPacer({ name: 'cpic', maxConcurrent: 3 });
+/**
+ * Optional reads hold at most two of those three slots, so a source that answers them slowly or not
+ * at all never keeps the main reads of another call waiting.
+ */
+const optionalPacer = createPacer({ name: 'cpic-optional', maxConcurrent: 2 });
+/** An optional read lasts no longer than one request may, with its queue time and retries included. */
+const optionalBudgetMs = 10_000;
 
 /** Keep both header and body consumption under the attempt clock, without logging error bodies. */
 async function request(
@@ -192,24 +199,27 @@ function classify(error: unknown): McpError {
 
 /** One tool invocation's shared clock, HTTP-attempt count and provenance. */
 export class CpicWorkflow {
-  private attempts = 0;
-  private readonly urls = new Set<string>();
-  private readonly origins = new WeakMap<object, string>();
-  private readonly accessedAt = new Date().toISOString();
-
   constructor(
     private readonly ctx: Context,
     private readonly signal: AbortSignal,
     private readonly expiresAt: number,
+    /** One record per tool call, shared with the workflows its optional reads run on. */
+    private readonly shared = {
+      accessedAt: new Date().toISOString(),
+      attempts: 0,
+      origins: new WeakMap<object, string>(),
+      urls: new Set<string>(),
+    },
+    private readonly isOptional = false,
   ) {}
 
   /** Snapshot provenance after all of the workflow's source calls finish. */
   provenance(value?: unknown): CpicProvenance {
-    const requestUrls = [...this.urls];
+    const requestUrls = [...this.shared.urls];
     const rowVersions: CpicRowVersion[] = [];
     const visit = (current: unknown, path: string): void => {
       if (typeof current !== 'object' || current === null) return;
-      const origin = this.origins.get(current);
+      const origin = this.shared.origins.get(current);
       if (origin && 'version' in current && typeof current.version === 'number')
         rowVersions.push({
           path,
@@ -226,7 +236,7 @@ export class CpicWorkflow {
       source: 'CPIC Database',
       primarySourceUrl: 'https://www.clinpgx.org/',
       apiVersion: 'v1',
-      accessedAt: this.accessedAt,
+      accessedAt: this.shared.accessedAt,
       requestUrls,
       licenseUrl: 'https://github.com/cpicpgx/cpic-data/blob/master/LICENSE.md',
       policyUrl: 'https://www.clinpgx.org/page/dataUsagePolicy',
@@ -237,28 +247,34 @@ export class CpicWorkflow {
   /** Preserve source origin when adding joined evidence to a source record. */
   join<T extends object, U extends object>(record: T, additions: U): T & U {
     const joined = { ...record, ...additions };
-    const origin = this.origins.get(record);
-    if (origin) this.origins.set(joined, origin);
+    const origin = this.shared.origins.get(record);
+    if (origin) this.shared.origins.set(joined, origin);
     return joined;
   }
 
   private remember(value: unknown, requestUrl: string): void {
     if (typeof value !== 'object' || value === null) return;
-    this.origins.set(value, requestUrl);
+    this.shared.origins.set(value, requestUrl);
     for (const nested of Object.values(value)) this.remember(nested, requestUrl);
+  }
+
+  /** Run one request in a shared slot. An optional read first takes one of the two it may hold. */
+  private paced<T>(task: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    const request = () => pacer.run(task, { signal });
+    return this.isOptional ? optionalPacer.run(request, { signal }) : request();
   }
 
   /** Fetch one page, probing one extra row when the source omits an exact count. */
   async page<E extends CpicEndpoint>(endpoint: E, query: CpicQuery = {}): Promise<CpicPage<E>> {
     const limit = query.limit ?? 25;
     const offset = query.offset ?? 0;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
-      throw validationError('CPIC public pages are limited to 100 rows.', {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > maxPageRows)
+      throw validationError(`CPIC pages are limited to ${maxPageRows} rows.`, {
         reason: 'invalid_selector',
         retryable: false,
       });
     const requestUrl = buildCpicUrl(endpoint, { ...query, limit: limit + 1 });
-    this.urls.add(requestUrl);
+    this.shared.urls.add(requestUrl);
     const remaining = this.expiresAt - Date.now();
     if (remaining <= 0)
       throw timeout('CPIC workflow deadline exceeded.', {
@@ -267,52 +283,49 @@ export class CpicWorkflow {
       });
     const result = await withRetry(
       async ({ signal, remainingMs }) =>
-        pacer.run(
-          async () => {
-            const attemptBudget = Math.min(10_000, remainingMs, this.expiresAt - Date.now());
-            if (attemptBudget <= 0)
-              throw timeout('CPIC workflow deadline exceeded.', {
-                reason: 'retry_deadline_exceeded',
-                deadlineMs: 45_000,
+        this.paced(async () => {
+          const attemptBudget = Math.min(10_000, remainingMs, this.expiresAt - Date.now());
+          if (attemptBudget <= 0)
+            throw timeout('CPIC workflow deadline exceeded.', {
+              reason: 'retry_deadline_exceeded',
+              deadlineMs: 45_000,
+            });
+          if (this.shared.attempts >= 100) throw queryTooBroad(100);
+          this.shared.attempts++;
+          try {
+            const response = await request(requestUrl, attemptBudget, signal);
+            const text = response.text;
+            if (/^\s*<(?:!doctype\s+html|html[\s>])/i.test(text)) {
+              throw serviceUnavailable('CPIC returned a maintenance page.', {
+                reason: 'upstream_unavailable',
+                retryable: true,
               });
-            if (this.attempts >= 100) throw queryTooBroad(100);
-            this.attempts++;
-            try {
-              const response = await request(requestUrl, attemptBudget, signal);
-              const text = response.text;
-              if (/^\s*<(?:!doctype\s+html|html[\s>])/i.test(text)) {
-                throw serviceUnavailable('CPIC returned a maintenance page.', {
-                  reason: 'upstream_unavailable',
-                  retryable: true,
-                });
-              }
-              let json: unknown;
-              try {
-                json = JSON.parse(text);
-              } catch {
-                throw serializationError('CPIC returned malformed JSON.', { retryable: false });
-              }
-              const parsed = recordSchemas[endpoint].array().safeParse(json);
-              if (!parsed.success)
-                throw serializationError('CPIC returned an incompatible record shape.', {
-                  retryable: false,
-                });
-              const range = contentRange(response.headers.get('content-range'));
-              if (range.start !== null && range.start !== offset)
-                throw serializationError('CPIC returned a different page offset.', {
-                  retryable: false,
-                });
-              // Generic schema lookup is validated above; the endpoint fixes the record type.
-              return { rows: parsed.data as CpicRecord<E>[], total: range.total };
-            } catch (error) {
-              const total = pastEnd(error);
-              if (total !== undefined && offset >= total)
-                return { rows: [] as CpicRecord<E>[], total };
-              throw classify(error);
             }
-          },
-          { signal },
-        ),
+            let json: unknown;
+            try {
+              json = JSON.parse(text);
+            } catch {
+              throw serializationError('CPIC returned malformed JSON.', { retryable: false });
+            }
+            const parsed = recordSchemas[endpoint].array().safeParse(json);
+            if (!parsed.success)
+              throw serializationError('CPIC returned an incompatible record shape.', {
+                retryable: false,
+              });
+            const range = contentRange(response.headers.get('content-range'));
+            if (range.start !== null && range.start !== offset)
+              throw serializationError('CPIC returned a different page offset.', {
+                retryable: false,
+              });
+            // Generic schema lookup is validated above; the endpoint fixes the record type.
+            return { rows: parsed.data as CpicRecord<E>[], total: range.total };
+          } catch (error) {
+            const total = pastEnd(error);
+            if (total !== undefined && offset >= total)
+              return { rows: [] as CpicRecord<E>[], total };
+            throw classify(error);
+          }
+        }, signal),
       {
         maxRetries: 2,
         baseDelayMs: 1000,
@@ -335,6 +348,24 @@ export class CpicWorkflow {
       page: { limit, offset, returned: items.length, total: result.total, nextOffset },
       requestUrl,
     };
+  }
+
+  /**
+   * Run a read that only supplements complete rows, on the workflow passed to `read`, which bounds
+   * its slots and its time. Every source failure yields `undefined`, including the deadline and the
+   * attempt ceiling. The caller's cancellation and an unexpected exception still reject.
+   * Cancellation is read from the caller's signal because one that lands during a retry wait
+   * arrives as the raw abort reason, as the workflow deadline can.
+   */
+  async optional<T>(read: (workflow: CpicWorkflow) => Promise<T>): Promise<T | undefined> {
+    const expiresAt = Math.min(this.expiresAt, Date.now() + optionalBudgetMs);
+    try {
+      return await read(new CpicWorkflow(this.ctx, this.signal, expiresAt, this.shared, true));
+    } catch (error) {
+      if (this.ctx.signal.aborted || !(error instanceof McpError || this.signal.aborted))
+        throw error;
+      return undefined;
+    }
   }
 
   /** Exhaust a bounded related list; overflow fails instead of dropping source rows. */
@@ -366,20 +397,33 @@ export class CpicWorkflow {
 
 /** CPIC workflow entry point; every tool call must use one workflow. */
 export class CpicService {
-  /** Bound the complete tool workflow, including all requests, queues and retries. */
+  /** Bound the complete tool workflow, and end every request, queue and retry with it. */
   workflow<T>(ctx: Context, run: (workflow: CpicWorkflow) => Promise<T>): Promise<T> {
     return withRetry(
       async ({ signal }) => {
-        const workflow = new CpicWorkflow(ctx, signal, Date.now() + 45_000);
-        const result = await run(workflow);
-        if (typeof result === 'object' && result !== null && 'provenance' in result)
-          result.provenance = workflow.provenance(result);
-        return result;
+        // One failed read ends the call, so its siblings must not keep requesting or retrying.
+        const ended = new AbortController();
+        const workflow = new CpicWorkflow(
+          ctx,
+          AbortSignal.any([signal, ended.signal]),
+          Date.now() + 45_000,
+        );
+        try {
+          const result = await run(workflow);
+          if (typeof result === 'object' && result !== null && 'provenance' in result)
+            result.provenance = workflow.provenance(result);
+          return result;
+        } finally {
+          ended.abort();
+        }
       },
       {
         maxRetries: 0,
         signal: ctx.signal,
         deadlineMs: 45_000,
+        // Each request already retries and counts its attempts. This wrapper owns only the deadline
+        // and cancellation, so treating an error as transient would overwrite that count.
+        isTransient: () => false,
         operation: 'CPIC workflow',
         context: ctx,
       },
@@ -398,5 +442,6 @@ export function getCpicService(): CpicService {
 }
 /** Release queued HTTP work during application shutdown. */
 export function disposeCpicService(): void {
+  optionalPacer.dispose();
   pacer.dispose();
 }
