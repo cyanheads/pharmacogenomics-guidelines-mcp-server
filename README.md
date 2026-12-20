@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/pharmacogenomics-guidelines-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/pharmacogenomics-guidelines-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/pharmacogenomics-guidelines-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/pharmacogenomics-guidelines-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/pharmacogenomics-guidelines-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/pharmacogenomics-guidelines-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -39,7 +39,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
 | `pgx_get_guideline` | Retrieve guideline coverage, publications, drugs and pairs by ID, gene or drug |
 | `pgx_lookup_diplotype` | Translate a diplotype or HLA allele status into its gene result, activity score and lookup key |
 | `pgx_get_recommendations` | Browse or match source prescribing recommendations and opt-in example CDS test alerts |
-| `pgx_search_alleles` | Find allele names, function, defining variants and population frequencies |
+| `pgx_search_alleles` | Search a gene by allele name or dbSNP rsID for function, defining variants and population frequencies |
 | `pgx_list_reference` | List genes, gene-specific results, controlled vocabulary and input formats |
 
 ### Agent skill
@@ -50,7 +50,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
 
 ### `pgx_search_pairs` <sub>tool</sub>
 
-- Combine `geneSymbol`, `drugName` (literal substring), `drugId`, `rxnormId`, `atcId`, `cpicLevel`, `provisional`, `pgxTesting` and `usedForRecommendation` with AND. RxNorm/ATC prefixes and ATC letters accept any casing. Outer whitespace is ignored and blanks are unset.
+- Combine `geneSymbol`, `drugName` (literal substring), `drugId`, `rxnormId`, `atcId`, `cpicLevel`, `provisional`, `pgxTesting` and `usedForRecommendation` with AND. RxNorm/ATC prefixes and ATC letters accept any casing. Blank free-text filters are unset. Omit unused enum filters (`cpicLevel`, `pgxTesting`, `usedForRecommendation`).
 - Short `atcId` values match the class itself and codes starting with that prefix. For example, `N06AB` includes sertraline (`N06AB06`). Seven-character codes and the source placeholder `NA` match exactly. Searching `N` excludes `NA`. Check `effectiveQuery.atcMatch` for the applied rule.
 - `limit` defaults to 25, up to 1,000 per call. Continue from `page.nextOffset`.
 - Returns complete pair records, each with its drug record and guideline link. `Retired` pairs appear only with `includeRetired: true` or `cpicLevel: "Retired"`.
@@ -64,7 +64,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
   - `by: "gene"` with `geneSymbol`
   - `by: "drug"` with exactly one of `drugName` (exact, case-insensitive) or `drugId`
 - Default `view: "summary"` pages complete guideline records with exact `drugCount` and `pairCount`, plus `retiredPairCount` when CPIC marks any linked pair Retired. `view: "drugs"` or `"pairs"` requires `by: "id"`, retains the guideline descriptor, and pages the selected top-level collection; the other collection is omitted.
-- Each descriptor includes the guideline’s `publications` when available, newest year first. Use their PMID, PMCID, DOI and journal fields for citations. Missing or null publication data means the bibliography is unknown.
+- Each descriptor includes the guideline’s `publications` when available, newest year first. Use their PMID, PMCID, DOI and journal fields for citations. Check `fulltextfile` for the paper and `supplements` for supporting files even when `url` is null. The server returns links without downloading files. Missing or null publication data means the bibliography is unknown.
 - `limit` defaults to 25, up to 100 per call. Follow `page.nextOffset`. Drug coverage includes direct guideline IDs and links from CPIC gene–drug pairs.
 - No coverage returns `found: false`. An ambiguous drug name returns paged `candidates`; `page`, `shown` and `truncated` then describe those candidates. Retry with a `drugId` from that list.
 
@@ -76,6 +76,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
   - star alleles (`*1/*2`, `*1x2/*4`)
   - HLA allele status (`*57:01 positive`)
   - non-star notation (`c.1905+1G>A (*2A)/Reference`)
+- Exact notation wins. On a miss, a matching gene prefix can precede a star allele or a single non-star value separated by whitespace, as in `MT-RNR1 m.1555A>G`. Copy numbers accept `>=` for `≥`, as in `*1x>=3/*4`.
 - Returns `found`, `matchedDiplotype`, `guidance`, and every matching source record with its gene result, activity score, EHR priority and lookup key.
 - Several matching records are left ambiguous, never resolved to one. No result is calculated.
 - `function1`/`activityvalue1` and `function2`/`activityvalue2` follow CPIC's function combination, not the allele order in `diplotype` or your request. For one allele's assignment, call `pgx_search_alleles` with its exact `name`.
@@ -92,8 +93,9 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
 - `mode: "genotype"` takes `genotype`: 1–25 gene → diplotype entries, each of which must resolve uniquely. An optional drug selector narrows the results.
 - `mode: "results"` discovers across drugs from `geneResults`, or `geneSymbol` with one `phenotype`/`activityScore`. An optional drug selector narrows the results. Unrelated panel genes do not exclude a recommendation; conflicting results for its prerequisites do.
 - Source gene `lookupmethod` determines accepted result kinds: `PHENOTYPE` permits `phenotype`; `ACTIVITY_SCORE` permits `phenotype` or `activityScore`; `ALLELE_STATUS` permits `alleleStatus`. Values are validated against source result/score fields. Phenotypes never become calculated scores. Inspect `pgx_list_reference` topics `genes` and `phenotypes` before matching.
+- A matching `alleleStatus` gene prefix accepts any case and optional whitespace before `*`, as in `hla-b *57:01 positive`. For CYP2D6, `activityScore: ">=3"` and `"≥3"` match the CPIC threshold `≥3.0`. The score `3.0` stays distinct.
 - For score genes in `test_alerts`, an explicit alert phenotype takes precedence. If the gene’s phenotype is absent, the alert’s activity score and lookup key must agree on a score CPIC lists for the supplied phenotype. All matching scores remain distinct.
-- All modes accept an exact `population`, `limit` (default 10, up to 400) and `offset`. `incompleteLimit` (default 25, up to 2,000) is independent; `incompleteOffset` pages missing-gene diagnostics through `incompletePage.nextOffset`.
+- All modes match the whole `population` label ignoring case and outer whitespace. Returned rows retain CPIC’s spelling and spacing. Page with `limit` (default 10, up to 400) and `offset`. `incompleteLimit` (default 25, up to 2,000) is independent; `incompleteOffset` pages missing-gene diagnostics through `incompletePage.nextOffset`.
 - `status` is `exploratory`, `matched`, `no_match`, `incomplete` or `unresolved`. Drug and results matching require at least one overlapping supplied gene, reject conflicts on overlapping prerequisites, and ignore unrelated validated panel genes. A row matches only when every gene in its lookup key has an explicit result. Inspect `incompleteDrugs` for the full per-drug summary across pages. Row diagnostics name the drug when available and list omitted genes and any untested named alleles in `missingAlleles`.
 - Empty-result notices distinguish unresolved drugs, absent recommendation tables, population mismatches and past-end pages. Where source coverage exists, a no-table notice links the guideline for consultation and counts the drug's linked pairs CPIC marks Retired. When the check for an empty table fails, a genotype or results call stays `no_match` and its notice says so.
 - Alert view returns complete source records in `alerts`, including ordered `alerttext`, singular `phenotype`, lookup keys, allele statuses, scores, populations and versions, plus `drugName` from the drug record of its `drugid`. If the name lookup fails, the alerts return without names and a notice says so. `No CDS`, `n/a`, sparse fields and explicit source `No Result` rows remain intact. Omitted genetics never become `No Result`. Missing prerequisites appear in `incompleteAlerts`, with a source alert ID, drug details and missing prerequisites, without alert text. `items` and `incompleteMatches` remain empty; `page` and `incompletePage` describe alerts and diagnostics. Default responses omit both alert fields.
@@ -103,6 +105,7 @@ Clinical pharmacogenomics evidence from the public [CPIC Database API](https://a
 ### `pgx_search_alleles` <sub>tool</sub>
 
 - Requires `geneSymbol`. Use `name` for an exact match or `nameContains` for a case-insensitive literal fragment. For DPYD, `*2A` finds `c.1905+1G>A (*2A)`. Only `name` retries a matching gene-prefixed star allele without the prefix after a miss. Combine either with `clinicalFunctionalStatus` for a case-insensitive exact status. Check `effectiveQuery` for the applied filters.
+- `name` and `nameContains` accept `>=` for `≥` in copy numbers. Use `dbsnpId` (`rs` followed by digits, case-insensitive) to select definitions with an explicit call at a locus. For example, `rs4149056` on `SLCO1B1` includes the reference allele `*1`. The filter works with either name selector and the status filter. Requested variant lists still include every locus in each returned definition.
 - `limit` defaults to 25, up to 400 per call. Nonpositive, fractional and unsafe limits fail before fetching. `offset` is a nonnegative safe integer.
 - Set `includePopulationFrequencies: true` to join complete population-frequency evidence for the requested page. Follow `page.nextOffset` for the next page.
 - Set `includeDefinitionVariants: true` independently to retrieve `definitionVariants` with source allele codes and sequence locations. Look up `chromosequenceid` in `pgx_list_reference` under `genes` for the chromosome accession. The same flag adds `definitionNotes` and `definitionChanges`: CPIC's complete allele-definition notes and change history for the whole gene, which can qualify a variant (for example as a proxy for another) and need not apply to any allele on the page. Both return on every page that has alleles, `[]` when CPIC has none. If one can't be retrieved, the page returns without it and a notice says so. The tool reports CPIC definitions and does not call alleles from variants.

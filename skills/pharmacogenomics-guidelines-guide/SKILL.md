@@ -4,7 +4,7 @@ description: Turn a patient's pharmacogenomic results (star-allele diplotypes, H
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -26,6 +26,7 @@ CPIC guideline data from the public CPIC Database, with ClinPGx testing labels: 
 | Gene result value | `pgx_list_reference` topic `phenotypes` (`result`, `activityscore`), or the `lookupkey` from `pgx_lookup_diplotype` |
 | Source population | The `population` values of a drug-mode browse, or the notice a population mismatch returns |
 | Allele name | `pgx_search_alleles` `name` |
+| `dbsnpId` | The rsID from the panel or `definitionVariants[].sequence_location.dbsnpid` in an allele search with `includeDefinitionVariants: true` |
 
 A diplotype's `lookupkey` is the value recommendations are keyed on, and its kind follows the gene's `lookupmethod`:
 
@@ -41,6 +42,8 @@ Diplotype notation, for `pgx_lookup_diplotype` and genotype mode:
 |:--|:--|
 | `*17/*2` | As written; either allele order resolves |
 | `*1x2/*4` | Copy number spelled out. `xN` does not resolve, and not every copy number is tabulated (`*1x3/*4` is absent) |
+| `*1x>=3/*4` | `*1x≥3/*4` or as written. Keep the copy count as printed, without decimal padding. |
+| `MT-RNR1 m.1555A>G` | As written with `geneSymbol: "MT-RNR1"`, or `m.1555A>G`. Separate the symbol from a non-star name with whitespace. |
 | `HLA-B*57:01 Positive` | As written, or `*57:01 positive`; the gene prefix and the case of the status word are tolerated |
 | DPYD `*1/*2A` | `c.1905+1G>A (*2A)/Reference`. DPYD alleles are HGVS-style names with the legacy star in parentheses, and the normal allele is `Reference`; star-only notation does not resolve |
 
@@ -58,11 +61,13 @@ CPIC's DPYD and RYR1 diplotype rows represent a genotype by its two functionally
 
 - **Check incomplete drugs alongside matches.** `incompleteDrugs` summarizes the withheld rows for each drug across all pages. For CYP2C19 `*2/*17` alone, the tricyclics also need CYP2D6 and sertraline needs CYP2B6. Use the individual diagnostics to see which requirements belong to each source row.
 
-- **Report every population row.** One drug splits into rows by `population`, each with its own classification. CYP2C19 Intermediate Metabolizer on clopidogrel is Strong for `CVI ACS PCI`, No Recommendation for `CVI non-ACS non-PCI`, and Moderate for `NVI`. Filter to the patient's population or present the rows separately; never merge them. Some source populations end in a space; pass the trimmed text.
+- **Report every population row.** One drug splits into rows by `population`, each with its own classification. CYP2C19 Intermediate Metabolizer on clopidogrel is Strong for `CVI ACS PCI`, No Recommendation for `CVI non-ACS non-PCI`, and Moderate for `NVI`. Filter to the patient's population or present the rows separately; never merge them. The filter ignores case and outer whitespace. Preserve the full label, including distinctions such as `CVI ACS PCI` and `CVI non-ACS non-PCI`.
 
 - **`no_match` does not mean CPIC has no guidance.** Read `notices` before concluding that. An inexact drug name or a population the drug lacks can return `no_match`. The population notice lists the source populations.
 
 - **For score genes, prefer the score.** On an `ACTIVITY_SCORE` gene a phenotype matches every score in its band: codeine with CYP2D6 Intermediate Metabolizer returns four rows, scores 0.25 to 1.0. The score returns the one row for the patient, and `1` matches the source's `1.0`. Use the phenotype only when the lab reported no score or diplotype, and keep its per-score rows distinct.
+
+For CYP2D6, keep the inequality from the report. `>=3` and `≥3` select the threshold `≥3.0`. Sending `3` instead selects the separate `3.0` result.
 
 ## Workflows
 
@@ -72,6 +77,6 @@ CPIC's DPYD and RYR1 diplotype rows represent a genotype by its two functionally
 
 **Finding a source allele name.** If a DPYD lab report says `*2A`, search that fragment with `pgx_search_alleles` using `nameContains`. Follow `page.nextOffset` and check the full names before passing one into a diplotype. Use exact `name` once you know the spelling. Narrow by `clinicalFunctionalStatus` such as `no function` or request population evidence with `includePopulationFrequencies: true`.
 
-**Checking panel coverage.** Request `includeDefinitionVariants: true` for the alleles of interest. Read `definitionNotes` and `definitionChanges` in the same response: they cover the whole gene and can qualify a variant, for example as a proxy for another. Compare each `sequence_location.dbsnpid` with the panel. For a chromosome position, get the gene’s `chromosequenceid` from `pgx_list_reference` and confirm the reference sequence agrees with the panel before comparing coordinates. A missing rsID alone tells you nothing about coverage.
+**Checking panel coverage.** In `pgx_search_alleles`, combine `geneSymbol` with `dbsnpId` to find definitions with an explicit call at the locus. For example, `SLCO1B1` and `rs4149056` return the reference allele `*1` as well as `*5`. Check `variantallele` at the matching location before distinguishing the calls. Request `includeDefinitionVariants: true` to inspect every locus in each matching definition. Read `definitionNotes` and `definitionChanges` in the same response: they cover the whole gene and can qualify a variant, for example as a proxy for another. Compare each `sequence_location.dbsnpid` with the panel. For a chromosome position, get the gene’s `chromosequenceid` from `pgx_list_reference` and confirm the reference sequence agrees with the panel before comparing coordinates. A missing rsID alone tells you nothing about coverage.
 
-**Citing a guideline for a drug class.** Search `pgx_search_pairs` by ATC prefix, for example `N06AB`. Use the returned drug IDs with `pgx_get_guideline`. Check each guideline’s `publications` for the original and any updates, and its `retiredPairCount`, which counts the pairs CPIC marks Retired. The PMIDs on a pair describe that pair’s evidence and can differ from the guideline bibliography.
+**Citing a guideline for a drug class.** Search `pgx_search_pairs` by ATC prefix, for example `N06AB`. Use the returned drug IDs with `pgx_get_guideline`. Check each guideline’s `publications` for the original and any updates, and its `retiredPairCount`, which counts the pairs CPIC marks Retired. A paper can have a null `url` and still link to a PDF in `fulltextfile`. Check that paper’s `supplements` for companion files, such as the calculator on guideline `100425`. The PMIDs on a pair describe that pair’s evidence and can differ from the guideline bibliography.

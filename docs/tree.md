@@ -1,6 +1,6 @@
 # pharmacogenomics-guidelines-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 14:20:04
+Generated on: 2026-12-20 22:04:26
 
 ```text
 pharmacogenomics-guidelines-mcp-server/
@@ -165,6 +165,7 @@ pharmacogenomics-guidelines-mcp-server/
 │   ├── services/
 │   │   └── cpic/
 │   │       ├── cpic-service.ts
+│   │       ├── decimal.ts
 │   │       ├── discovery.ts
 │   │       ├── evidence.ts
 │   │       ├── incomplete-matches.ts
@@ -195,6 +196,7 @@ pharmacogenomics-guidelines-mcp-server/
 │       │   └── evidence-contract.test.ts
 │       ├── recommendations/
 │       │   ├── boundaries.test.ts
+│       │   ├── decimal.test.ts
 │       │   ├── fixtures.ts
 │       │   ├── incomplete-diagnostics.test.ts
 │       │   ├── notices.test.ts
@@ -203,6 +205,7 @@ pharmacogenomics-guidelines-mcp-server/
 │       │   ├── recommendations-contract.test.ts
 │       │   ├── results-mode.test.ts
 │       │   ├── safe-errors.test.ts
+│       │   ├── selector-aliases.test.ts
 │       │   └── test-alerts.test.ts
 │       ├── tool-shared/
 │       │   ├── identifier-cost.test.ts
