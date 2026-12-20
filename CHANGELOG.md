@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.3](changelog/0.4.x/0.4.3.md) — 2026-12-20
+
+Search allele definitions by dbSNP rsID and follow CPIC links to full-text papers and supplements. Selector aliases preserve the original CPIC labels.
+
 ## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-15
 
 One call now returns up to 1,000 pairs or 400 alleles, recommendations or alerts. Test alerts name their drugs, allele variants come with CPIC's definition notes and change history, and text containing U+0000 is refused instead of matching another record.
