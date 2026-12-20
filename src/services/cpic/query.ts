@@ -80,7 +80,8 @@ const projections = {
   atc: { endpoint: 'drug', select: 'drugid,name,atcid' },
   publications: {
     endpoint: 'guideline',
-    select: '*,publications:publication(id,title,year,month,journal,pmid,pmcid,doi,url,version)',
+    select:
+      '*,publications:publication(id,title,year,month,journal,pmid,pmcid,doi,url,fulltextfile,version,supplements:publication_supplement(id,description,url,version))',
   },
   definitionVariants: {
     endpoint: 'allele',
@@ -91,6 +92,7 @@ const projections = {
 /** Internal query arguments; the endpoint fixes select and stable ordering. */
 export interface CpicQuery {
   alertPhenotype?: { gene: string; phenotype: string; scores: readonly string[] };
+  dbsnpId?: string;
   diplotypeLookup?: DiplotypeKey;
   filters?: readonly CpicFilter[];
   limit?: number;
@@ -170,6 +172,7 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
   const projection = query.projection && projections[query.projection];
   if (
     (projection && endpoint !== projection.endpoint) ||
+    (query.dbsnpId !== undefined && endpoint !== 'allele') ||
     (query.alertPhenotype && endpoint !== 'test_alert')
   ) {
     throw validationError('Unsupported CPIC query for this endpoint.', {
@@ -183,9 +186,23 @@ export function buildCpicUrl(endpoint: CpicEndpoint, query: CpicQuery = {}): str
       : endpoint === 'allele'
         ? '*,allele_definition(*)'
         : '*';
-  url.searchParams.set('select', projection?.select ?? select);
-  if (query.projection === 'publications')
+  const fields = projection?.select ?? select;
+  if (query.dbsnpId !== undefined) {
+    rejectNul(endpoint, 'dbsnpId', query.dbsnpId);
+    // Filtering the returned definition itself would discard calls at sibling locations.
+    url.searchParams.set(
+      'select',
+      `${fields},hit:allele_definition!inner(allele_location_value!inner(sequence_location!inner()))`,
+    );
+    url.searchParams.set(
+      'hit.allele_location_value.sequence_location.dbsnpid',
+      `eq.${query.dbsnpId}`,
+    );
+  } else url.searchParams.set('select', fields);
+  if (query.projection === 'publications') {
     url.searchParams.set('publications.order', 'year.desc.nullslast,id.asc');
+    url.searchParams.set('publications.supplements.order', 'id.asc');
+  }
   url.searchParams.set('order', orders[endpoint]);
   url.searchParams.set('limit', String(limit));
   url.searchParams.set('offset', String(offset));

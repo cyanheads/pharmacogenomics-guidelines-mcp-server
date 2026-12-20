@@ -7,6 +7,17 @@ import { findByBatches } from './discovery.js';
 import type { CpicFilter } from './query.js';
 import type { Diplotype } from './records.js';
 
+/** Only a leading gene label may introduce a non-star sequence. */
+function normalizeAllele(gene: string, value: string, allowLabel: boolean) {
+  let allele = value.trim();
+  if (allele.slice(0, gene.length).toUpperCase() === gene) {
+    const suffix = allele.slice(gene.length);
+    const trimmed = suffix.trimStart();
+    if (trimmed.startsWith('*') || (allowLabel && trimmed && trimmed !== suffix)) allele = trimmed;
+  }
+  return allele.replace(/^(\*\d+x)\s*>=\s*(\d+)$/, '$1≥$2');
+}
+
 /** Resolve only source-supported notation; keep every matching source row. */
 export async function resolveDiplotype(
   workflow: CpicWorkflow,
@@ -38,23 +49,12 @@ export async function resolveDiplotype(
     const parts = inputDiplotype.split('/');
     const [first, second] = parts;
     if (parts.length === 2 && first?.trim() && second?.trim()) {
-      const normalize = (part: string, allowPairPrefix: boolean) => {
-        const allele = part.trim();
-        if (!allele.toUpperCase().startsWith(geneSymbol)) return allele;
-        const suffix = allele.slice(geneSymbol.length);
-        // Retain the established whitespace-delimited prefix on a full non-star pair.
-        return suffix.trimStart().startsWith('*') || (allowPairPrefix && /^\s+\S/.test(suffix))
-          ? suffix.trimStart()
-          : allele;
-      };
-      const left = normalize(first, true);
-      const right = normalize(second, false);
+      const left = normalizeAllele(geneSymbol, first, true);
+      const right = normalizeAllele(geneSymbol, second, false);
       if (!(await attempt(`${left}/${right}`))) await attempt(`${right}/${left}`);
     } else if (parts.length === 1) {
-      const suffix = inputDiplotype.toUpperCase().startsWith(geneSymbol)
-        ? inputDiplotype.slice(geneSymbol.length).trimStart()
-        : inputDiplotype;
-      if (suffix.startsWith('*') && !(await attempt(suffix)) && geneSymbol.startsWith('HLA-')) {
+      const suffix = normalizeAllele(geneSymbol, inputDiplotype, true);
+      if (!(await attempt(suffix)) && geneSymbol.startsWith('HLA-') && suffix.startsWith('*')) {
         const status = suffix.match(/^(\*\S+)\s+(positive|negative)$/i);
         if (status) await attempt(`${status[1]} ${status[2]?.toLowerCase()}`);
       }
@@ -80,6 +80,7 @@ export async function resolveDiplotype(
 /** Normalized allele selectors and public page bounds. */
 export interface AlleleSearch {
   clinicalFunctionalStatus?: string;
+  dbsnpId?: string;
   geneSymbol: string;
   includeDefinitionVariants: boolean;
   includePopulationFrequencies: boolean;
@@ -109,8 +110,12 @@ function definitionEntries<E extends 'file_note' | 'change_log'>(
 export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch) {
   const filters: CpicFilter[] = [{ column: 'genesymbol', operator: 'eq', value: input.geneSymbol }];
   if (input.name !== undefined) filters.push({ column: 'name', operator: 'eq', value: input.name });
-  if (input.nameContains !== undefined)
-    filters.push({ column: 'name', operator: 'substring', value: input.nameContains });
+  const effectiveNameContains = input.nameContains
+    ?.split('>=')
+    .map((part) => part.trim())
+    .join('≥');
+  if (effectiveNameContains !== undefined)
+    filters.push({ column: 'name', operator: 'substring', value: effectiveNameContains });
   if (input.clinicalFunctionalStatus !== undefined)
     filters.push({
       column: 'clinicalfunctionalstatus',
@@ -118,29 +123,29 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
       value: input.clinicalFunctionalStatus,
     });
   let effectiveName = input.name;
+  const selection = { filters, ...(input.dbsnpId !== undefined && { dbsnpId: input.dbsnpId }) };
   const pageQuery = {
+    ...selection,
     ...(input.includeDefinitionVariants && { projection: 'definitionVariants' as const }),
     limit: input.limit,
     offset: input.offset,
   };
-  let result = await workflow.page('allele', { ...pageQuery, filters });
+  let result = await workflow.page('allele', pageQuery);
   if (input.name !== undefined && result.items.length === 0) {
-    const suffix = input.name.toUpperCase().startsWith(input.geneSymbol.toUpperCase())
-      ? input.name.slice(input.geneSymbol.length).trimStart()
-      : '';
-    if (suffix.startsWith('*')) {
+    const alias = normalizeAllele(input.geneSymbol, input.name, false);
+    if (alias !== input.name) {
       const exactExists =
         result.page.total !== null
           ? result.page.total > 0
           : input.offset > 0 &&
-            (await workflow.page('allele', { filters, limit: 1 })).items.length > 0;
+            (await workflow.page('allele', { ...selection, limit: 1 })).items.length > 0;
       if (!exactExists) {
-        effectiveName = suffix;
+        effectiveName = alias;
         result = await workflow.page('allele', {
           ...pageQuery,
           filters: filters.map((filter) =>
             filter.column === 'name'
-              ? { column: 'name', operator: 'eq' as const, value: suffix }
+              ? { column: 'name', operator: 'eq' as const, value: alias }
               : filter,
           ),
         });
@@ -149,7 +154,7 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
   }
   const { items, page } = result;
   if (!items.length || (!input.includePopulationFrequencies && !input.includeDefinitionVariants))
-    return { effectiveName, items, page, provenance: workflow.provenance() };
+    return { effectiveName, effectiveNameContains, items, page, provenance: workflow.provenance() };
   const [frequencies, definitionNotes, definitionChanges] = await Promise.all([
     input.includePopulationFrequencies
       ? findByBatches(
@@ -184,6 +189,7 @@ export async function searchAlleles(workflow: CpicWorkflow, input: AlleleSearch)
   });
   return {
     effectiveName,
+    effectiveNameContains,
     items: joined,
     ...(definitionNotes && { definitionNotes }),
     ...(definitionChanges && { definitionChanges }),

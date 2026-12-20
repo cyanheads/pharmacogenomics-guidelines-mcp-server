@@ -213,6 +213,10 @@ describe('pgx_lookup_diplotype contract', () => {
     expect(output).toMatchObject({ found: true, matchedDiplotype: notation, records: [record] });
   });
   it.each([
+    ['CYP2C19F508del', ['CYP2C19F508del']],
+    ['OTHER F508del', ['OTHER F508del']],
+    ['c.1905+1G>A (*2A)', ['c.1905+1G>A (*2A)']],
+    ['*1x≥3/*4', ['*1x≥3/*4', '*4/*1x≥3']],
     ['CYP2C19*1/CYP2C19*2', ['CYP2C19*1/CYP2C19*2', '*1/*2', '*2/*1']],
     ['*1 / *1', ['*1 / *1', '*1/*1']],
     ['OTHER*1/CYP2C19*2', ['OTHER*1/CYP2C19*2', 'OTHER*1/*2', '*2/OTHER*1']],
@@ -240,6 +244,30 @@ describe('pgx_lookup_diplotype contract', () => {
       assertTwin(await runToolContract(lookupDiplotypeTool, { geneSymbol: 'CYP2C19', diplotype })),
     ).toMatchObject({ found: true, matchedDiplotype: diplotype, records: [exact] });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['G6PD', 'g6pd A- 202A_376G', 'A- 202A_376G'],
+    ['MT-RNR1', 'MT-RNR1  m.1555A>G', 'm.1555A>G'],
+    ['CYP2D6', '*1x>=3/*4', '*1x≥3/*4'],
+    ['CYP2D6', 'CYP2D6*4 / cyp2d6 *2x >= 3', '*2x≥3/*4'],
+    ['CYP2D6', '*1x>=3/*4x>=3', '*1x≥3/*4x≥3'],
+  ])('resolves %s alias %s without losing ambiguity', async (geneSymbol, diplotype, matched) => {
+    const records = ['one', 'two'].map((description) => ({
+      genesymbol: geneSymbol,
+      diplotype: matched,
+      description,
+    }));
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      const value = new URL(url).searchParams.get('diplotype')?.slice(3) ?? '';
+      seen.push(value);
+      return source(value === matched ? records : []);
+    });
+    expect(
+      assertTwin(await runToolContract(lookupDiplotypeTool, { geneSymbol, diplotype })),
+    ).toMatchObject({ found: true, inputDiplotype: diplotype, matchedDiplotype: matched, records });
+    expect(seen[0]).toBe(diplotype);
+    expect(new Set(seen).size).toBe(seen.length);
   });
   it.each([0, 2])('retains missing or ambiguous source results (%i records)', async (count) => {
     const rows = Array.from({ length: count }, (_, index) => ({
@@ -289,6 +317,27 @@ describe('diplotype slot descriptions', () => {
 });
 
 describe('pgx_search_alleles contract', () => {
+  it.each([
+    [{ name: '*1x>=3' }, 'eq.*1x≥3', '*1x≥3'],
+    [{ name: 'CYP2D6 *2x >= 3' }, 'eq.*2x≥3', '*2x≥3'],
+    [{ name: '*4x>=3' }, 'eq.*4x≥3', '*4x≥3'],
+    [{ nameContains: '>= 3' }, 'imatch.≥3', '≥3'],
+  ] as const)('resolves copy number selector %j', async (selector, filter, effective) => {
+    const name = 'name' in selector ? effective : '*1x≥3';
+    const row = { id: 1, genesymbol: 'CYP2D6', name, definitionid: 2 };
+    const { requests } = alleleSource({
+      allele: async (url) => source(url.searchParams.get('name') === filter ? [row] : []),
+    });
+    const result = assertTwin(
+      await runToolContract(searchAllelesTool, { geneSymbol: 'CYP2D6', ...selector }),
+    );
+    expect(result.items).toEqual([row]);
+    expect(result.effectiveQuery).toMatchObject({
+      ['name' in selector ? 'name' : 'nameContains']: effective,
+    });
+    if ('name' in selector)
+      expect(requests[0]?.url.searchParams.get('name')).toBe(`eq.${selector.name}`);
+  });
   it('sends a complete HGVS name literally and leaves the default definition intact', async () => {
     const name = 'c.1905+1G>A (*2A)';
     const row = {
@@ -451,6 +500,142 @@ describe('pgx_search_alleles contract', () => {
     allele_definition: { id: 4, genesymbol: 'CYP2C19', name: '*2', pharmvarid: null, version: 8 },
   };
   const variantSelect = '*,allele_definition(*,allele_location_value(*,sequence_location(*)))';
+  describe('dbsnpId', () => {
+    const column = 'hit.allele_location_value.sequence_location.dbsnpid';
+    const geneSymbol = 'CYP2C19';
+    it.each(['rs', '123', 'rs 1', 'rs-1', 'rs１', 'rs1.2', 'rs2\n3', 'rs1&x', 'rs1\0'])(
+      'rejects %j before fetching',
+      async (dbsnpId) => {
+        const { requests } = alleleSource({ allele: rowsOf([]) });
+        const result = await runToolContract(searchAllelesTool, { geneSymbol, dbsnpId });
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'invalid_selector',
+              recovery: { hint: expect.stringContaining('dbsnpId') },
+            },
+          },
+        });
+        expect(JSON.stringify(result.content)).toContain('dbsnpId');
+        expect(requests).toHaveLength(0);
+      },
+    );
+    it('omits a blank selector from the URL, echo and notice', async () => {
+      const { requests } = alleleSource({ allele: rowsOf([]) });
+      const output = assertTwin(
+        await runToolContract(searchAllelesTool, { geneSymbol, dbsnpId: '  ' }),
+      );
+      expect(output.effectiveQuery).not.toHaveProperty('dbsnpId');
+      expect(JSON.stringify(output.notices)).not.toContain('dbsnpId');
+      expect(requests[0]?.url.searchParams.has(column)).toBe(false);
+      expect(requests[0]?.url.searchParams.get('select')).toBe('*,allele_definition(*)');
+    });
+    it('keeps all sibling calls, locations and origins alongside optional evidence', async () => {
+      const variants = [
+        {
+          locationid: 5,
+          variantallele: 'R',
+          sequence_location: { id: 5, dbsnpid: 'rs4244285', version: 7 },
+        },
+        {
+          locationid: 6,
+          variantallele: 'T',
+          sequence_location: { id: 6, dbsnpid: null, position: 123, version: 8 },
+        },
+      ];
+      const { requests } = alleleSource({
+        allele: async () =>
+          source([
+            {
+              ...allele,
+              allele_definition: { ...allele.allele_definition, allele_location_value: variants },
+            },
+          ]),
+        population_frequency_view: rowsOf([]),
+      });
+      const output = assertTwin(
+        await runToolContract(searchAllelesTool, {
+          geneSymbol,
+          dbsnpId: ' RS4244285 ',
+          nameContains: '*2',
+          clinicalFunctionalStatus: 'No function',
+          includeDefinitionVariants: true,
+          includePopulationFrequencies: true,
+        }),
+      );
+      const params = requests[0]?.url.searchParams;
+      expect(params?.get(column)).toBe('eq.rs4244285');
+      expect(params?.get('select')).toContain(variantSelect);
+      expect(params?.get('name')).toBe('imatch.\\*2');
+      expect(params?.get('clinicalfunctionalstatus')).toBe('imatch.^No function$');
+      expect(requests).toHaveLength(4);
+      for (const { url } of requests.slice(1)) expect(url.searchParams.has(column)).toBe(false);
+      expect(output.items).toStrictEqual([
+        { ...allele, definitionVariants: variants, populationFrequencies: [] },
+      ]);
+      expect(output).toMatchObject({
+        effectiveQuery: { dbsnpId: 'rs4244285', nameContains: '*2' },
+        definitionNotes: [],
+        definitionChanges: [],
+        provenance: {
+          rowVersions: expect.arrayContaining([
+            {
+              path: '/items/0/definitionVariants/1/sequence_location',
+              version: 8,
+              requestIndex: 0,
+            },
+          ]),
+        },
+      });
+    });
+    it('filters the exact name, existence check and copy-number retry', async () => {
+      const { requests } = alleleSource({ allele: async () => Response.json([]) });
+      const output = assertTwin(
+        await runToolContract(searchAllelesTool, {
+          geneSymbol: 'CYP2D6',
+          name: 'CYP2D6*1x>=3',
+          dbsnpId: 'rS001',
+          offset: 1,
+        }),
+      );
+      expect(
+        requests.map(({ url }) => ['name', column, 'offset'].map((k) => url.searchParams.get(k))),
+      ).toEqual([
+        ['eq.CYP2D6*1x>=3', 'eq.rs001', '1'],
+        ['eq.CYP2D6*1x>=3', 'eq.rs001', '0'],
+        ['eq.*1x≥3', 'eq.rs001', '1'],
+      ]);
+      expect(output.effectiveQuery).toMatchObject({ name: '*1x≥3', dbsnpId: 'rs001' });
+      expect(JSON.stringify(output.notices)).toContain('name and dbsnpId filters');
+    });
+    it.each([
+      [0, 400, 400],
+      [400, 1, null],
+      [401, 0, null],
+    ] as const)('pages filtered rows at offset %i', async (offset, returned, nextOffset) => {
+      const rows = Array.from({ length: 401 }, (_, id) => ({ ...allele, id }));
+      const { requests } = alleleSource({
+        allele: async ({ searchParams }) =>
+          searchParams.get(column) === 'eq.rs1'
+            ? source(rows.slice(offset, offset + 401), 401, offset)
+            : source([]),
+      });
+      const output = assertTwin(
+        await runToolContract(searchAllelesTool, {
+          geneSymbol,
+          dbsnpId: 'rs1',
+          limit: 400,
+          offset,
+        }),
+      );
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.url.searchParams.get('offset')).toBe(String(offset));
+      expect(output.page).toMatchObject({ returned, nextOffset, total: 401 });
+      expect(output.items).toEqual(rows.slice(offset, offset + 400));
+      if (!returned) expect(JSON.stringify(output.notices)).toContain('past the last row');
+    });
+  });
   it.each([
     ['*2a', 'imatch.\\*2a'],
     ['(*2A)', 'imatch.\\(\\*2A\\)'],
@@ -1172,6 +1357,7 @@ describe('selectors containing U+0000', () => {
     },
     { tool: searchAllelesTool, source: 'allele.genesymbol', input: { geneSymbol: bad } },
     { tool: searchAllelesTool, source: 'allele.name', input: { ...gene, name: bad } },
+    { tool: searchAllelesTool, source: 'allele.dbsnpId', input: { ...gene, dbsnpId: bad } },
     { tool: searchAllelesTool, source: 'allele.name', input: { ...gene, nameContains: bad } },
     {
       tool: searchAllelesTool,

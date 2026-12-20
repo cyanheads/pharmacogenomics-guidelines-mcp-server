@@ -409,6 +409,50 @@ describe('pgx_search_pairs', () => {
 });
 
 describe('pgx_get_guideline', () => {
+  it.each([
+    { by: 'id', guidelineId: 1 },
+    { by: 'id', guidelineId: 1, view: 'pairs', offset: 2 },
+    { by: 'id', guidelineId: 1, view: 'drugs' },
+    { by: 'gene', geneSymbol: 'G' },
+    { by: 'drug', drugId: 'D1' },
+  ] as const)('keeps paper links and supplement origins for %j', async (input) => {
+    const publications = [
+      { id: 8, fulltextfile: null, supplements: null },
+      {
+        id: 9,
+        url: null,
+        fulltextfile: 'https://example.org/full.pdf',
+        supplements: [
+          { id: 1, url: 'https://example.org/appendix.pdf', description: clinicalText },
+          { id: 2, url: 'https://example.org/calc.xls', description: null, version: 12 },
+        ],
+      },
+      { id: 10, supplements: [] },
+      { id: 11 },
+    ];
+    const requests = guidelineTables({
+      guideline: [{ ...guideline, genes: ['G'], publications }],
+      drug: [drug],
+      pair_view: [pair],
+    });
+    const result = await runToolContract(pgxGetGuideline, input);
+    const output = twin(result);
+    expect(output.guidelines).toStrictEqual([
+      { record: { ...guideline, genes: ['G'] }, publications, drugCount: 1, pairCount: 1 },
+    ]);
+    // On duplicate drug coverage, discovery keeps the pair-linked copy.
+    const requestIndex = requests.findLastIndex((url) => url.pathname === '/v1/guideline');
+    expect(requests[requestIndex]?.searchParams.get('select')).toContain(
+      'supplements:publication_supplement(',
+    );
+    expect(output.provenance).toMatchObject({
+      rowVersions: expect.arrayContaining([
+        { path: '/guidelines/0/publications/1/supplements/1', version: 12, requestIndex },
+      ]),
+    });
+    for (const file of ['full.pdf', 'appendix.pdf', 'calc.xls'])
+      expect(JSON.stringify(result.content)).toContain(`](<https://example.org/${file}>)`);
+  });
   it.each(['summary', 'drugs', 'pairs'] as const)(
     'retains ordered sparse citations and their origins in %s',
     async (view) => {
@@ -774,7 +818,7 @@ describe('pgx_list_reference', () => {
           limit: 1001,
         }),
       );
-      const verificationDate = topic === 'input_formats' ? '2026-12-15' : '2026-10-19';
+      const verificationDate = topic === 'input_formats' ? '2026-12-20' : '2026-10-19';
       expect(output).toMatchObject({
         page: { offset: 0, limit: 100, nextOffset: null },
         provenance: { verificationDate, requestUrls: [] },
@@ -1146,6 +1190,13 @@ describe('discovery source failure boundaries', () => {
       'atcId',
       'publications',
       'nameContains',
+      'dbsnpId',
+      'rs4149056',
+      '>=3',
+      '≥3.0',
+      'fulltextfile',
+      'supplements',
+      'population',
       'includeDefinitionVariants',
     ])
       expect(JSON.stringify(output.items)).toContain(name);

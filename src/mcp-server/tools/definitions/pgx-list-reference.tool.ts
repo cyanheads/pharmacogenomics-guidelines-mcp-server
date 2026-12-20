@@ -98,12 +98,12 @@ const staticRows = {
     {
       value: 'guideline selectors',
       meaning:
-        'pgx_get_guideline by=id requires guidelineId, by=gene requires geneSymbol, and by=drug requires exactly one drugName or drugId. Omit other-mode selectors. Default view=summary pages complete guideline records with publications and exact related counts. view=drugs or pairs requires by=id and pages only that collection. Follow page.nextOffset. Ambiguous drug names page candidates instead.',
+        'pgx_get_guideline by=id requires guidelineId, by=gene requires geneSymbol, and by=drug requires exactly one drugName or drugId. Omit other-mode selectors. Default view=summary pages complete guideline records with publications and exact related counts. Look for fulltextfile and supplements on each paper, even when its url is null. view=drugs or pairs requires by=id and pages only that collection. Follow page.nextOffset. Ambiguous drug names page candidates instead.',
       sourceUrl: apiUrl,
     },
     {
       value: 'allele and guideline paging',
-      meaning: `limit defaults to 25. One call returns at most ${capText(pageLimits.alleles)} alleles or ${capText(pageLimits.guidelines)} guideline rows. ${overCapRule} Nonpositive, fractional or unsafe limits fail before fetching. Allele and guideline pages retain complete rows. Use either name for an exact allele name or nameContains for a case-insensitive literal fragment. includeDefinitionVariants=true adds definition locations to each allele, plus definitionNotes and definitionChanges for the whole gene. Every page that has alleles returns both lists whole, or a notice names one that could not be retrieved. includePopulationFrequencies=true adds population evidence. Use either or both. Follow page.nextOffset.`,
+      meaning: `limit defaults to 25. One call returns at most ${capText(pageLimits.alleles)} alleles or ${capText(pageLimits.guidelines)} guideline rows. ${overCapRule} Nonpositive, fractional or unsafe limits fail before fetching. Allele and guideline pages retain complete rows. Use either name for an exact allele name or nameContains for a case-insensitive literal fragment. Filter by dbsnpId (rs followed by digits, e.g. rs4149056) for definitions with an explicit call, including reference calls. The filter keeps other loci in the same definition. includeDefinitionVariants=true adds definition locations to each allele, plus definitionNotes and definitionChanges for the whole gene. Every page that has alleles returns both lists whole, or a notice names one that could not be retrieved. includePopulationFrequencies=true adds population evidence. Use either or both. Follow page.nextOffset.`,
       sourceUrl: apiUrl,
     },
     {
@@ -114,13 +114,13 @@ const staticRows = {
     {
       value: 'source result notation',
       meaning:
-        'Source-supported diplotypes include star alleles, HLA allele-specific positive/negative status and non-star sequence names. Gene lookupmethod determines result kinds. PHENOTYPE permits phenotype, ACTIVITY_SCORE permits phenotype or activityScore, and ALLELE_STATUS permits alleleStatus. For score genes, alerts missing a gene’s phenotype can match any source score for that phenotype. Inspect genes and phenotypes topics. Never infer omitted genes or convert a phenotype to a single score.',
+        'Source-supported diplotypes include star alleles, HLA allele-specific positive/negative status and non-star sequence names. A matching gene prefix can precede a star allele or a space-separated single non-star name. Copy numbers accept >= for ≥. Gene lookupmethod determines result kinds. PHENOTYPE permits phenotype, ACTIVITY_SCORE permits phenotype or activityScore, and ALLELE_STATUS permits alleleStatus. An alleleStatus prefix must match the gene, ignoring case. A threshold score such as >=3 can match ≥3.0, distinct from 3.0. For score genes, alerts missing a gene’s phenotype can match any source score for that phenotype. Inspect genes and phenotypes topics. Never infer omitted genes or convert a phenotype to a single score.',
       sourceUrl: apiUrl,
     },
     {
       value: 'recommendation selectors',
       meaning:
-        'pgx_get_recommendations mode=drug requires one drugName or drugId; result filters are phenotype/activityScore with geneSymbol, or geneResults. mode=genotype requires up to 25 explicit gene/diplotype entries. PGX_LARGE_GENE_PANELS=false limits both gene maps to 10 entries. mode=results requires geneResults or geneSymbol with phenotype/activityScore. Genotype/results optionally accept one drug selector. Follow page.nextOffset and incompletePage.nextOffset independently. Omit fields belonging to other modes.',
+        'pgx_get_recommendations mode=drug requires one drugName or drugId; result filters are phenotype/activityScore with geneSymbol, or geneResults. mode=genotype requires up to 25 explicit gene/diplotype entries. PGX_LARGE_GENE_PANELS=false limits both gene maps to 10 entries. mode=results requires geneResults or geneSymbol with phenotype/activityScore. Genotype/results optionally accept one drug selector. The population filter matches a whole label ignoring case and outer whitespace. Follow page.nextOffset and incompletePage.nextOffset independently. Omit fields belonging to other modes.',
       sourceUrl: apiUrl,
     },
     {
@@ -243,7 +243,7 @@ export const pgxListReference = tool('pgx_list_reference', {
     }
     const items = staticRows[input.topic];
     const provenance = staticProvenance(
-      input.topic === 'input_formats' ? '2026-12-15' : '2026-10-19',
+      input.topic === 'input_formats' ? '2026-12-20' : '2026-10-19',
     );
     const page = {
       limit: 100,

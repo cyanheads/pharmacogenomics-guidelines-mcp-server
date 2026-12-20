@@ -58,7 +58,7 @@ const fields = {
 export const pgxGetGuideline = tool('pgx_get_guideline', {
   title: 'Get guideline coverage',
   description:
-    'Retrieve guideline coverage by source ID, exact gene symbol or exact drug name/ID. Default summary pages complete guideline records with publications and exact drugCount/pairCount, plus retiredPairCount when CPIC marks any linked pair Retired. view=drugs or pairs requires by=id and pages only that related collection, retaining its guideline descriptor. Ambiguous drug names page candidates for retry with drugId. Follow page.nextOffset for the selected collection. Missing coverage is found=false. Consult linked guidelines before clinical use.',
+    'Retrieve guideline coverage by source ID, exact gene symbol or exact drug name/ID. Default summary pages complete guideline records with publications, full-text and supplement links, and exact drugCount/pairCount, plus retiredPairCount when CPIC marks any linked pair Retired. view=drugs or pairs requires by=id and pages only that related collection, retaining its guideline descriptor. Ambiguous drug names page candidates for retry with drugId. Follow page.nextOffset for the selected collection. Missing coverage is found=false. Consult linked guidelines before clinical use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({ ...fields, limit: limitField(pageLimits.guidelines), offset: offsetSchema }),
   output: z.object({

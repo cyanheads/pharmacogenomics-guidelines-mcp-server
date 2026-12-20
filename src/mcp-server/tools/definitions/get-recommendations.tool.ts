@@ -39,7 +39,7 @@ const resultValue = z
   .string()
   .min(1)
   .max(500)
-  .describe('Exact source result or activity-score string; outer whitespace is ignored.');
+  .describe('Source result or activity-score string. Outer whitespace is ignored.');
 const geneResultSchema = z
   .discriminatedUnion('kind', [
     z.strictObject({
@@ -51,13 +51,17 @@ const geneResultSchema = z
     z.strictObject({
       kind: z
         .literal('activityScore')
-        .describe('Match a source activity score by exact decimal equivalence.'),
+        .describe(
+          'Match a source activity score by decimal equivalence. For a unique ≥ threshold, >=3 and ≥3 match ≥3.0 but never 3.0.',
+        ),
       value: resultValue,
     }),
     z.strictObject({
       kind: z
         .literal('alleleStatus')
-        .describe('Match one named allele status, including its allele identity.'),
+        .describe(
+          'Match one named allele status. A matching gene prefix accepts any case and optional whitespace before *.',
+        ),
       value: resultValue,
     }),
   ])
@@ -94,7 +98,9 @@ const inputSchema = z.object({
       z
         .string()
         .max(500)
-        .describe('Exact source decimal or nonnumeric score label; blank means unset.'),
+        .describe(
+          'Source decimal or label. For a unique ≥ threshold, >=3 and ≥3 match ≥3.0 but never 3.0. Blank means unset.',
+        ),
       z.number().describe('A supplied numeric source score; no score is calculated.'),
     ])
     .optional()
@@ -115,7 +121,9 @@ const inputSchema = z.object({
         .string()
         .min(1)
         .max(500)
-        .describe('Source-supported diplotype or named allele-status notation.'),
+        .describe(
+          'Source diplotype or named allele status. Copy numbers accept >= for ≥. Separate a leading gene symbol from non-star notation with whitespace.',
+        ),
     )
     .optional()
     .describe(
@@ -123,7 +131,7 @@ const inputSchema = z.object({
     ),
   population: optionalTextSchema(
     200,
-    'Exact source population after outer whitespace trimming; all matching rows are retained.',
+    'Whole source population label, ignoring case and outer whitespace. All matching rows are retained.',
   ),
   limit: limitField(pageLimits.recommendations),
   offset: offsetSchema,

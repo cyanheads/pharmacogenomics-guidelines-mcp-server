@@ -19,6 +19,7 @@ it.each([
   const params = new URL(buildCpicUrl(endpoint)).searchParams;
   expect(params.get('select')).toBe(select);
   expect(params.has('publications.order')).toBe(false);
+  expect(params.has('publications.supplements.order')).toBe(false);
 });
 
 it('quotes each alert alternative as one JSON containment operand', () => {
@@ -48,9 +49,10 @@ it('selects only ATC candidate fields and skips unassigned records', () => {
 it('orders embedded citations without changing the parent page order', () => {
   const params = new URL(buildCpicUrl('guideline', { projection: 'publications' })).searchParams;
   expect(params.get('select')).toBe(
-    '*,publications:publication(id,title,year,month,journal,pmid,pmcid,doi,url,version)',
+    '*,publications:publication(id,title,year,month,journal,pmid,pmcid,doi,url,fulltextfile,version,supplements:publication_supplement(id,description,url,version))',
   );
   expect(params.get('publications.order')).toBe('year.desc.nullslast,id.asc');
+  expect(params.get('publications.supplements.order')).toBe('id.asc');
   expect(params.get('order')).toBe('id.asc');
 });
 
@@ -68,6 +70,22 @@ it('embeds variant and location rows in the filtered allele page', () => {
 });
 
 it.each([
+  [undefined, '*,allele_definition(*)'],
+  ['definitionVariants', '*,allele_definition(*,allele_location_value(*,sequence_location(*)))'],
+] as const)('filters by rsID independently of %s', (projection, select) => {
+  const query: CpicQuery = { dbsnpId: 'rs4149056' };
+  if (projection) query.projection = projection;
+  const params = new URL(buildCpicUrl('allele', query)).searchParams;
+  expect(params.get('select')).toBe(
+    `${select},hit:allele_definition!inner(allele_location_value!inner(sequence_location!inner()))`,
+  );
+  expect(params.getAll('hit.allele_location_value.sequence_location.dbsnpid')).toEqual([
+    'eq.rs4149056',
+  ]);
+});
+
+it.each([
+  { dbsnpId: 'rs4149056' },
   { projection: 'atc' },
   { projection: 'publications' },
   { projection: 'definitionVariants' },
@@ -85,6 +103,7 @@ describe('U+0000 in a filter operand', () => {
   const bad = `PRIVATE_HEAD${nul}PRIVATE_TAIL`;
   it.each<[string, CpicEndpoint, CpicQuery]>([
     ['drug.drugid', 'drug', { filters: [{ column: 'drugid', operator: 'eq', value: bad }] }],
+    ['allele.dbsnpId', 'allele', { dbsnpId: bad }],
     ['drug.name', 'drug', { filters: [{ column: 'name', operator: 'neq', value: bad }] }],
     ['drug.name', 'drug', { filters: [{ column: 'name', operator: 'iexact', value: bad }] }],
     [

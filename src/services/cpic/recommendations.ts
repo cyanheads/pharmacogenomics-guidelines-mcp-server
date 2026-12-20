@@ -4,6 +4,7 @@
  */
 import { serializationError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { type CpicWorkflow, queryTooBroad } from './cpic-service.js';
+import { decimal } from './decimal.js';
 import {
   countRetired,
   type DrugSelector,
@@ -64,23 +65,23 @@ async function noTableNotice(workflow: CpicWorkflow, drug: Drug): Promise<string
   return `This CPIC drug has no tabulated recommendation rows. Consult the source guidelines. ${consultation.join(' | ')}`;
 }
 
-function decimal(value: string): string | null {
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) return null;
-  const negative = value.startsWith('-');
-  const unsigned = value.replace(/^[+-]/, '');
-  const [whole = '', fraction = ''] = unsigned.split('.');
-  const integer = whole.replace(/^0+/, '') || '0';
-  const tail = fraction.replace(/0+$/, '');
-  const magnitude = tail ? `${integer}.${tail}` : integer;
-  return negative && magnitude !== '0' ? `-${magnitude}` : magnitude;
-}
 function equalScore(left: string, right: string): boolean {
-  return left === right || (decimal(left) !== null && decimal(left) === decimal(right));
+  if (left === right) return true;
+  const normalized = decimal(left);
+  return normalized !== null && normalized === decimal(right);
 }
+
+/** Resolve aliases only on input. Threshold labels in source rows must still agree literally. */
+function threshold(value: string) {
+  if (value.startsWith('≥')) return decimal(value.slice(1).trimStart());
+  if (value.startsWith('>=')) return decimal(value.slice(2).trimStart());
+  return null;
+}
+
 function statusAlias(gene: string, value: string): string {
-  return value.startsWith(gene) && value.slice(gene.length).trim().startsWith('*')
-    ? value.slice(gene.length).trim()
-    : value;
+  if (value.slice(0, gene.length).toUpperCase() !== gene) return value;
+  const suffix = value.slice(gene.length).trim();
+  return suffix.startsWith('*') ? suffix : value;
 }
 function hlaAllele(gene: string, value: string): string | undefined {
   if (gene === 'HLA-A' || gene === 'HLA-B')
@@ -175,25 +176,17 @@ async function resolveResults(
       ),
     ];
     const supplied = input.kind === 'alleleStatus' ? statusAlias(gene, input.value) : input.value;
-    const matches = values.filter((value) =>
-      input.kind === 'activityScore'
-        ? equalScore(value, supplied)
-        : value.toLowerCase() === supplied.toLowerCase(),
-    );
-    const exact = values.find((value) => value === supplied);
-    const selected = exact ?? (matches.length === 1 ? matches[0] : undefined);
-    if (
-      selected === undefined &&
-      !(
-        input.kind === 'activityScore' &&
-        matches.length > 0 &&
-        matches.every((value) => equalScore(value, supplied))
-      )
-    )
-      throw unsupported();
-    const value = selected ?? supplied;
-    resolved[gene] = { kind: input.kind, value };
     if (input.kind === 'activityScore') {
+      let matches = values.filter((score) => equalScore(score, supplied));
+      if (!matches.length) {
+        const bound = threshold(supplied);
+        if (bound === null) throw unsupported();
+        matches = values.filter((score) => threshold(score) === bound);
+        if (matches.length > 1) throw unsupported();
+      }
+      const [value] = matches;
+      if (value === undefined) throw unsupported();
+      resolved[gene] = { kind: input.kind, value };
       for (const score of matches)
         candidates.push({
           column: 'activityscore',
@@ -202,6 +195,12 @@ async function resolveResults(
         });
       continue;
     }
+    const folded = supplied.toLowerCase();
+    const matches = values.filter((value) => value.toLowerCase() === folded);
+    const exact = matches.find((value) => value === supplied);
+    const value = exact ?? (matches.length === 1 ? matches[0] : undefined);
+    if (value === undefined) throw unsupported();
+    resolved[gene] = { kind: input.kind, value };
     if (input.kind === 'alleleStatus') {
       candidates.push(lookupFilter(gene, value));
       continue;
@@ -347,7 +346,8 @@ export async function getRecommendations(workflow: CpicWorkflow, input: Recommen
   let populationMiss = false;
   function selectPopulation(rows: Recommendation[]) {
     if (input.population === undefined) return rows;
-    const selected = rows.filter((row) => row.population?.trim() === input.population);
+    const population = input.population.toLowerCase();
+    const selected = rows.filter((row) => row.population?.trim().toLowerCase() === population);
     if (rows.length && !selected.length) {
       populationMiss = true;
       const values = [

@@ -32,7 +32,7 @@ export const lookupDiplotypeTool = tool('pgx_lookup_diplotype', {
       .min(1)
       .max(500)
       .describe(
-        'Exact source diplotype or allele-specific status, such as *1/*2 or *15:02 positive.',
+        'Exact source diplotype or allele-specific status, such as *1/*2 or *15:02 positive. Copy numbers accept >= for ≥. Separate a leading gene symbol from non-star notation with whitespace.',
       ),
   }),
   output: z.object({

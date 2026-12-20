@@ -91,6 +91,21 @@ export const PublicationsSchema = z
         pmcid: text.describe('PubMed Central identifier as published.'),
         doi: text,
         url: text,
+        fulltextfile: text.describe('Full-text URL when supplied by CPIC.'),
+        supplements: z
+          .array(
+            z
+              .looseObject({
+                id,
+                description: text,
+                url: z.string().describe('Source URL for the supplemental file.'),
+                version: integer,
+              })
+              .describe('File attached to this publication.'),
+          )
+          .nullable()
+          .optional()
+          .describe('Supplement links in source ID order. Missing or null means unknown.'),
         version: integer,
       })
       .describe('Source guideline citation.'),
